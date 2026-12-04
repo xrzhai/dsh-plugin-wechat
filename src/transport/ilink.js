@@ -405,6 +405,7 @@ export class ILinkTransport {
     this.userId = options.userId?.trim() || undefined
     this.cdnBaseUrl = options.cdnBaseUrl ?? DEFAULT_CDN_BASE_URL
     this.longPollTimeoutMs = options.longPollTimeoutMs ?? 35_000
+    this.pollDeadlineMs = options.pollDeadlineMs ?? this.longPollTimeoutMs * 2 + 10_000
     this.log = options.log ?? (() => {})
     this.errLog = options.errLog ?? options.log ?? (() => {})
     // Outbound pacing lives on the transport, not in the send call sites: every
@@ -562,23 +563,36 @@ export class ILinkTransport {
       // poll round takes longer than the long-poll window plus margin, the
       // request is aborted underneath and the round counts as a failure so the
       // existing retry/backoff machinery runs.
-      const pollDeadlineMs = this.longPollTimeoutMs * 2 + 10_000
-      const pollWatchdog = setTimeout(() => this.abort.abort(), pollDeadlineMs)
+      const pollDeadlineMs = this.pollDeadlineMs
+      let expirePoll
+      const pollExpired = new Promise((_, reject) => { expirePoll = reject })
+      const pollWatchdog = setTimeout(() => {
+        this.abort.abort()
+        expirePoll(new Error('getUpdates watchdog deadline exceeded'))
+      }, pollDeadlineMs)
       let polled
       try {
-        polled = await this.getUpdatesImpl({
-          baseUrl: this.baseUrl,
-          token: this.token,
-          get_updates_buf: buf ?? '',
-          timeoutMs: this.longPollTimeoutMs,
-          abortSignal: this.abort.signal,
-        })
+        polled = await Promise.race([
+          this.getUpdatesImpl({
+            baseUrl: this.baseUrl,
+            token: this.token,
+            get_updates_buf: buf ?? '',
+            timeoutMs: this.longPollTimeoutMs,
+            abortSignal: this.abort.signal,
+          }),
+          pollExpired,
+        ])
       } catch (error) {
+        clearTimeout(pollWatchdog)
         // This is the whole crash class (issue #3): a rejection here used to
         // escape #loop, so `loopPromise` rejected — stop() then awaited a
         // rejected promise and the unhandled rejection took the DSH host with
         // it. One bad poll is a bad poll: count it, log it, back off, poll on.
         if (!this.running) break
+        if (this.abort.signal.aborted) {
+          this.errLog(`getUpdates watchdog: one poll round exceeded ${pollDeadlineMs}ms and the aborted request then threw; resetting the signal and retrying`)
+          this.abort = new AbortController()
+        }
         consecutiveFailures += 1
         const classified = classifyFetchError(error)
         this.errLog(`getUpdates threw (${classified.type}): ${classified.description}`)
