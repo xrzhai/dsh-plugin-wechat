@@ -48,7 +48,7 @@ Just talk to it in plain language:
 - **Direct a session**: *"Check if that session hit any errors"*, *"Have it add unit tests"*, or *"Stop that running session."*
 - **Fetch a local file**: *"Send me `D:\Projects\report.pdf`."*
 
-If you only want a standalone chat assistant and don't want WeChat to touch other desktop sessions, toggle off **Advanced → View and manage DSH sessions**. See [Session Dispatcher](docs/session-dispatcher.md) and [Security Notes](docs/security.md) for optional fine-grained restrictions.
+If you only want a standalone chat assistant and don't want WeChat to touch other desktop sessions, toggle off **Advanced → View and manage DSH sessions**. See [Session Dispatcher](https://github.com/xrzhai/dsh-plugin-wechat/blob/main/docs/session-dispatcher.md) and [Security Notes](https://github.com/xrzhai/dsh-plugin-wechat/blob/main/docs/security.md) for optional fine-grained restrictions.
 
 ### Quick Commands
 

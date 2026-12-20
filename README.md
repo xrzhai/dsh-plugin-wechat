@@ -52,7 +52,7 @@
 - **跨会话指挥**：“看看那个会话报错没有”、“让它把测试也补上”、“让那个正在跑的会话先停下来”。
 - **拿电脑里的文件**：“把 `D:\Projects\report.pdf` 发给我”。
 
-如果只想把微信当纯聊天窗口、不希望它碰电脑上的其他会话，去 **「高级 → 远程查看与管理 DSH 会话」** 把开关关掉即可。更细的目录与权限说明见[跨会话调度说明](docs/session-dispatcher.md)与[安全说明](docs/security.md)。
+如果只想把微信当纯聊天窗口、不希望它碰电脑上的其他会话，去 **「高级 → 远程查看与管理 DSH 会话」** 把开关关掉即可。更细的目录与权限说明见[跨会话调度说明](https://github.com/xrzhai/dsh-plugin-wechat/blob/main/docs/session-dispatcher.md)与[安全说明](https://github.com/xrzhai/dsh-plugin-wechat/blob/main/docs/security.md)。
 
 ### 常用微信口令
 

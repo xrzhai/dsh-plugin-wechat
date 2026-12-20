@@ -41,6 +41,7 @@ import fs from 'node:fs'
 import os from 'node:os'
 import path from 'node:path'
 import { pathToFileURL } from 'node:url'
+import { missingPackageReadmeLinks } from './lib/package-readme-links.mjs'
 
 const ROOT = path.resolve(import.meta.dirname, '..')
 const PKG_NAME = 'dsh-plugin-wechat'
@@ -496,6 +497,14 @@ function buildAndVerify() {
 		if (hit !== undefined) die(`the tarball contains ${hit}`, 'add it to .gitignore or the "files" list')
 	}
 	ok(`${files.length} files, no dev artifacts`)
+
+	for (const readme of ['package/README.md', 'package/README.en.md']) {
+		if (!files.includes(readme)) continue
+		const markdown = capture('tar', ['-xOzf', tarball, readme])
+		const missing = missingPackageReadmeLinks(markdown, readme, files)
+		if (missing.length > 0) die(`${readme} links to paths missing from the tarball: ${missing.join(', ')}`)
+	}
+	ok('packaged README inline links resolve inside the tarball or point to an external URL')
 
 	// File modes travel into the tarball. `npm pack` reads the filesystem, while
 	// git only records whether a file is executable — so a file that is 600 on
