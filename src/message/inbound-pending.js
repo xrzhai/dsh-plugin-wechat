@@ -158,33 +158,50 @@ export class InboundPendingStore {
     }
   }
 
-  #writeRecord(record) {
-    const written = atomicWriteJson(this.#recordPath(record.key), record, {
+  #persist(file, value, description) {
+    const written = atomicWriteJson(file, value, {
+      // #initialize established the private directory. Never implicitly
+      // re-create it with default permissions if it disappears mid-run.
+      createDirectory: false,
+      indent: 0,
       mode: 0o600,
       durable: true,
       warn: this.warn,
     })
-    if (!written) throw new InboundPendingError('inbound pending record could not be written durably')
+    if (!written) throw new InboundPendingError(`inbound ${description} could not be written durably`)
+    // Windows chmod only toggles the read-only flag. The temporary file was
+    // already opened writable. Keep the exact owner-only mode on POSIX.
+    if (process.platform === 'win32') return
     try {
-      fs.chmodSync(this.#recordPath(record.key), 0o600)
+      fs.chmodSync(file, 0o600)
     } catch (error) {
       if (error?.code !== 'EPERM' && error?.code !== 'EACCES' && error?.code !== 'ENOSYS') throw error
     }
-    return written
   }
 
-  #writeCompleted(ids) {
-    const written = atomicWriteJson(this.ledgerPath, { schemaVersion: SCHEMA_VERSION, ids }, {
-      mode: 0o600,
-      durable: true,
-      warn: this.warn,
-    })
-    if (!written) throw new InboundPendingError('inbound completed-message ledger could not be written durably')
-    try {
-      fs.chmodSync(this.ledgerPath, 0o600)
-    } catch (error) {
-      if (error?.code !== 'EPERM' && error?.code !== 'EACCES' && error?.code !== 'ENOSYS') throw error
+  #writeRecord(record) {
+    this.#persist(this.#recordPath(record.key), record, 'pending record')
+  }
+
+  #recordCompletion(id) {
+    const previous = this.completed
+    // stage normally rejects duplicates. Preserve the original move-to-end
+    // behavior for retries after a failed unlink and legacy duplicate rows.
+    const duplicate = this.completedSet.has(id)
+    const ids = duplicate
+      ? previous.filter(value => value !== id)
+      : previous.slice(previous.length === COMPLETED_LIMIT ? 1 : 0)
+    ids.push(id)
+    this.#persist(this.ledgerPath, { schemaVersion: SCHEMA_VERSION, ids }, 'completed-message ledger')
+    // Only publish the new FIFO after fsync and rename. Rebuilding a 4096-item
+    // Set for every completion creates substantial short-lived garbage.
+    if (duplicate || this.completedSet.size !== previous.length) {
+      this.completedSet = new Set(ids)
+    } else {
+      if (previous.length === COMPLETED_LIMIT) this.completedSet.delete(previous[0])
+      this.completedSet.add(id)
     }
+    this.completed = ids
   }
 
   /**
@@ -255,12 +272,7 @@ export class InboundPendingStore {
     const current = this.#readRecord(key)
     if (current.status !== 'ok') return false
     const id = current.record.id
-    if (id !== '') {
-      const ids = [...this.completed.filter((value) => value !== id), id].slice(-COMPLETED_LIMIT)
-      this.#writeCompleted(ids)
-      this.completed = ids
-      this.completedSet = new Set(ids)
-    }
+    if (id !== '') this.#recordCompletion(id)
     try {
       fs.unlinkSync(this.#recordPath(key))
     } catch (error) {
