@@ -156,10 +156,101 @@ test('a later stop supersedes a restart waiting for the previous stop handshake'
   assert.equal(transport.running, false)
 })
 
-test('overflow beyond a page resumes from disk in order, with redelivery, transient read failure and bypass', async t => {
-  t.mock.timers.enable({ apis: ['setTimeout'] })
+test('a stop requested inside a recovering handler waits for it and fences its completion on restart', { timeout: 5000 }, async t => {
+  const release = Promise.withResolvers()
+  const calls = []
+  const transport = fixture(t, {})
+  const store = transport.pendingStore
+  store.stage({ id: 'old', conversationId: 'peer' })
+  store.stage({ id: 'next', conversationId: 'peer' })
+  const complete = store.complete.bind(store)
+  let oldCanRetry
+  t.mock.method(store, 'complete', (key, options) => {
+    if (!oldCanRetry) oldCanRetry = options.canRetry
+    return complete(key, options)
+  })
+  let restart
+  const first = transport.start(async message => {
+    calls.push(message.id)
+    // Synchronous stop while dispatch is still registering this handler.
+    const stop = transport.stop()
+    restart = Promise.all([stop, transport.start(async next => { calls.push(next.id) })])
+    await release.promise
+  })
+  try {
+    await tick()
+    assert.equal(transport.running, false)
+    assert.deepEqual(calls, ['old'])
+  } finally {
+    release.resolve()
+  }
+  await Promise.all([first, restart])
+  await tick()
+  assert.equal(transport.running, true)
+  assert.equal(oldCanRetry(), false)
+  assert.deepEqual(calls, ['old', 'next'])
+  assert.deepEqual(JSON.parse(fs.readFileSync(store.ledgerPath, 'utf8')).ids, ['old', 'next'])
+})
+
+for (const persistent of [false, true]) {
+  test('Windows completion contention across chats and redelivery, persistent=' + persistent,
+    { skip: process.platform !== 'win32', timeout: 5000 }, async t => {
+      const errors = [], calls = []
+      const transport = fixture(t, { errLog: line => errors.push(line) })
+      const store = transport.pendingStore
+      const seed = store.stage({ id: 'history', conversationId: 'chat' })
+      assert.ok(store.claim(seed.key).ok)
+      assert.equal(store.complete(seed.key), true)
+      const batch = [raw('held'), raw('other', 'another'), raw('tail')]
+      for (const item of batch) store.stage({ id: item.message_id, conversationId: item.from_user_id })
+      const rename = fs.renameSync
+      const attempts = []
+      t.mock.method(fs, 'renameSync', (from, to) => {
+        if (to === store.ledgerPath) {
+          const { ids } = JSON.parse(fs.readFileSync(from, 'utf8'))
+          if (ids.at(-1) === 'held') {
+            attempts.push(ids)
+            if (persistent || attempts.length === 1) {
+              throw Object.assign(new Error('synthetic sharing conflict'), { code: 'EPERM', syscall: 'rename' })
+            }
+          }
+        }
+        return rename(from, to)
+      })
+      const tail = Promise.withResolvers()
+      const handler = async message => {
+        calls.push(message.id)
+        if (message.id === 'tail') tail.resolve()
+      }
+      await transport.start(handler)
+      await tail.promise
+      await transport.stop()
+      assert.equal(attempts.length, persistent ? 4 : 2)
+      assert.deepEqual(attempts[0], ['history', 'held'])
+      for (const ids of attempts.slice(1)) assert.deepEqual(ids, ['history', 'other', 'held'])
+      assert.equal(errors.some(line => line.includes('EPERM')), persistent)
+      let polls = 0
+      const reloaded = fixture(t, {
+        accountId: transport.accountId,
+        getUpdates: async () => ++polls === 1 ? { msgs: batch, get_updates_buf: 'replayed' } : never(),
+      })
+      await reloaded.start(handler)
+      await tick()
+      await reloaded.stop()
+      assert.equal(loadGetUpdatesBuf(reloaded.syncBufPath), 'replayed')
+      assert.deepEqual(calls, ['held', 'other', 'tail'])
+      assert.equal(reloaded.pendingStore.stage({ id: 'held' }).status, persistent ? 'started' : 'completed')
+      assert.deepEqual(reloaded.pendingStore.recover(), { queued: [], unresolved: persistent ? 1 : 0 })
+      assert.deepEqual(JSON.parse(fs.readFileSync(store.ledgerPath, 'utf8')).ids,
+        persistent ? ['history', 'other', 'tail'] : ['history', 'other', 'held', 'tail'])
+    })
+}
+
+test('overflow beyond a page resumes from disk in order, with redelivery, transient read failure and bypass', { timeout: 30_000 }, async t => {
   const ids = Array.from({ length: 137 }, (_, i) => String(i))
   const held = Promise.withResolvers()
+  const spill = Promise.withResolvers()
+  const finished = Promise.withResolvers()
   let polls = 0
   const events = []
   const warnings = []
@@ -179,8 +270,25 @@ test('overflow beyond a page resumes from disk in order, with redelivery, transi
   let scans = 0
   const recover = transport.pendingStore.recover.bind(transport.pendingStore)
   t.mock.method(transport.pendingStore, 'recover', () => {
-    if (++scans === 2) throw new Error('synthetic transient read failure')
+    if (++scans === 2) {
+      spill.resolve()
+      throw new Error('synthetic transient read failure')
+    }
     return recover()
+  })
+  // A Windows replacement can finish on a later timer. Observe actual
+  // completions, including /cancel and the second chat, before reading disk.
+  const complete = transport.pendingStore.complete.bind(transport.pendingStore)
+  let completed = 0
+  t.mock.method(transport.pendingStore, 'complete', async (...args) => {
+    try {
+      const result = await complete(...args)
+      if (++completed === ids.length + 2) finished.resolve()
+      return result
+    } catch (error) {
+      finished.reject(error)
+      throw error
+    }
   })
   await transport.start(async message => {
     events.push(message.id)
@@ -190,13 +298,12 @@ test('overflow beyond a page resumes from disk in order, with redelivery, transi
   const before = [...events]
   const pending = recover().queued.length
   held.resolve()
-  await tick()
+  await Promise.race([spill.promise, finished.promise])
   assert.deepEqual(before, ['0', '/cancel', 'other'])
   assert.equal(pending, 136)
   assert.equal(warnings.filter(line => line.includes('remains durably queued for')).length, 64)
   assert.equal(scans, 2)
-  t.mock.timers.tick(2000)
-  await tick()
+  await finished.promise
   assert.equal(scans, 4)
   assert.deepEqual(events, ['0', '/cancel', 'other', ...ids.slice(1)])
   assert.equal(loadGetUpdatesBuf(transport.syncBufPath), 'b')

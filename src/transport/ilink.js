@@ -355,6 +355,9 @@ export function createInboundScheduler({ onMessage, errLog, bypass = () => false
 
     /** Wait for everything dispatched so far; used by stop(), never by the loop. */
     async drain() {
+      // A handler may request stop synchronously inside dispatch. Let the
+      // dispatch stack register that very handler before inspecting the set.
+      await Promise.resolve()
       while (running.size > 0) await Promise.allSettled([...running])
     },
   }
@@ -498,7 +501,7 @@ export class ILinkTransport {
     const { signal } = this.#lifetime
     this.abort = new AbortController()
     this.#scheduler = createInboundScheduler({
-      onMessage: (message) => this.#runPersisted(message, onMessage),
+      onMessage: (message) => this.#runPersisted(message, onMessage, signal),
       errLog: this.errLog,
       bypass: this.#bypassQueue,
       maxQueuePerConversation: this.maxQueuePerConversation,
@@ -710,11 +713,12 @@ export class ILinkTransport {
    *
    * @param {any} message
    * @param {(message: any) => Promise<void>} onMessage
+   * @param {AbortSignal} signal The lifetime captured when this scheduler started.
    */
-  async #runPersisted(message, onMessage) {
+  async #runPersisted(message, onMessage, signal) {
     const record = this.#messageRecords.get(message)
     if (record === undefined) throw new Error('inbound message has no persistence record')
-    if (!this.running) return
+    if (!this.running || signal.aborted) return
     let claimed
     let claimAttempts = 0
     while (true) {
@@ -731,8 +735,8 @@ export class ILinkTransport {
           record,
           `message ${message.id || '(no id)'} remains durably queued because its started marker could not be persisted; retrying in ${delay}ms without running the handler`,
         )
-        await interruptibleSleep(delay, this.#lifetime.signal)
-        if (!this.running) return
+        await interruptibleSleep(delay, signal)
+        if (!this.running || signal.aborted) return
       }
     }
     if (claimed.ok !== true) {
@@ -757,9 +761,8 @@ export class ILinkTransport {
       this.errLog(`inbound message ${message.id || '(no id)'} failed after starting; it is retained and will not replay automatically`)
       throw error
     }
-    const scheduler = this.#scheduler
     if (await this.pendingStore.complete(record.key, {
-      canRetry: () => this.running && this.#scheduler === scheduler,
+      canRetry: () => this.running && !signal.aborted,
     }) !== true) {
       throw new Error('inbound handler finished but its completion marker could not be persisted')
     }
