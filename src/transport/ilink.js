@@ -17,7 +17,8 @@
  */
 import { getUpdates, sendMessage, getConfig, sendTyping, notifyStart, notifyStop, classifyFetchError } from '../../vendor/openclaw-weixin/api/api.js'
 import { MessageItemType, MessageState, MessageType, TypingStatus } from '../../vendor/openclaw-weixin/api/types.js'
-import { getSyncBufFilePath, loadGetUpdatesBuf, saveGetUpdatesBuf } from '../../vendor/openclaw-weixin/storage/sync-buf.js'
+import { getSyncBufFilePath, loadGetUpdatesBuf } from '../../vendor/openclaw-weixin/storage/sync-buf.js'
+import { atomicWriteJson } from '../atomic.js'
 import { CDN_BASE_URL as DEFAULT_CDN_BASE_URL } from '../../vendor/openclaw-weixin/auth/accounts.js'
 import { OutboundPacer } from '../message/rate-limit.js'
 import { createInboundPendingStore, INBOUND_NOT_ACCEPTED } from '../message/inbound-pending.js'
@@ -27,6 +28,9 @@ import { parseQuote } from '../message/quote.js'
 const MAX_CONSECUTIVE_FAILURES = 3
 const BACKOFF_DELAY_MS = 30_000
 const RETRY_DELAY_MS = 2_000
+// Per conversation, retain one page behind the scheduler. Further records
+// are already durable; remember only the first key of the next page.
+const OVERFLOW_PAGE_SIZE = 64
 
 /**
  * `errcode` the Bot API returns once the saved token stops being accepted. The
@@ -56,23 +60,29 @@ export class SessionRejectedError extends Error {
   }
 }
 
-const sleep = (ms) => new Promise((resolve) => setTimeout(resolve, ms))
-
-/**
- * A timer whose only job is to bound another promise.
- *
- * Unlike {@link sleep} it must not keep the event loop alive on its own: the
- * deadline is normally *lost* (notifyStart/notifyStop answer long before it),
- * and an armed 80 s timer would then hold the process open for the remainder of
- * the timeout after `stop()` — which is exactly what a disposed plugin must not
- * do, and what made one transport test take 80 s to finish.
- *
- * @param {number} ms
- */
-const deadline = (ms) => new Promise((resolve) => {
-  const timer = setTimeout(resolve, ms)
-  timer.unref?.()
-})
+// Clear the deadline and unsubscribe on every exit, even if the underlying
+// operation ignores cancellation. In particular a stuck poll must not hold
+// stop() until its watchdog fires.
+async function withDeadline(operation, ms, signal, onTimeout) {
+  let timer
+  let cancel
+  const deadline = new Promise((_, reject) => {
+    cancel = () => reject(signal.reason)
+    signal?.addEventListener('abort', cancel, { once: true })
+    timer = setTimeout(() => {
+      onTimeout?.()
+      reject(new Error('iLink deadline exceeded'))
+    }, ms)
+    if (!onTimeout) timer.unref?.()
+  })
+  try {
+    signal?.throwIfAborted()
+    return await Promise.race([operation(), deadline])
+  } finally {
+    clearTimeout(timer)
+    signal?.removeEventListener('abort', cancel)
+  }
+}
 
 /**
  * Recognise the abort the platform raises when a fetch/`res.text()` is
@@ -85,25 +95,17 @@ const deadline = (ms) => new Promise((resolve) => {
  */
 const isAbortError = (error) => error instanceof Error && error.name === 'AbortError'
 
-/**
- * Wait `ms`, but return early when `isRunning()` turns false.
- *
- * The retry/backoff sleeps run between poll rounds. A plain `sleep` makes
- * `stop()` wait out a 30s backoff before `loopPromise` settles, which stalls
- * plugin dispose and (in tests) hangs the harness. Stepping in 100ms slices
- * costs nothing and makes shutdown immediate.
- *
- * @param {number} ms
- * @param {() => boolean} isRunning
- * @returns {Promise<void>}
- */
-const interruptibleSleep = async (ms, isRunning) => {
-  const step = 100
-  let waited = 0
-  while (waited < ms && isRunning()) {
-    await sleep(Math.min(step, ms - waited))
-    waited += step
-  }
+function interruptibleSleep(ms, signal) {
+  return new Promise((resolve) => {
+    if (signal.aborted) return resolve()
+    const timer = setTimeout(done, ms)
+    function done() {
+      clearTimeout(timer)
+      signal.removeEventListener('abort', done)
+      resolve()
+    }
+    signal.addEventListener('abort', done, { once: true })
+  })
 }
 
 /**
@@ -412,12 +414,13 @@ export class ILinkTransport {
     // outbound item kind (text chunk, image, video, file) funnels through this
     // object, so one gate covers a chunked reply plus its media. The defaults
     // come from the pacer module, which documents the measured ban threshold.
-    this.pacer = options.pacer ?? new OutboundPacer({
-      ...(options.sendIntervalMs === undefined ? {} : { minIntervalMs: options.sendIntervalMs }),
-      ...(options.sendCooldownMs === undefined ? {} : { cooldownMs: options.sendCooldownMs }),
-      log: this.log,
+    this.#sendQueue = options.pacer instanceof OutboundPacer ? options.pacer : new OutboundPacer({
+      minIntervalMs: options.sendIntervalMs,
+      cooldownMs: options.sendCooldownMs,
       warn: this.errLog,
     })
+    // Lightweight injected gates need only implement acquire and outcome hooks.
+    this.pacer = options.pacer ?? this.#sendQueue
     this.outbound = options.outbound
     // The poll call is injectable so the resilience test can make one round
     // reject without a network double.
@@ -454,6 +457,10 @@ export class ILinkTransport {
 
   /** Set once the server refuses the session; see {@link SessionRejectedError}. */
   #onSessionRejected
+  #sendQueue
+  #lifetime = new AbortController()
+  #stopping
+  #stopGeneration = 0
   #sessionExpired = false
   /** @type {(message: any) => boolean} */
   #bypassQueue
@@ -467,7 +474,7 @@ export class ILinkTransport {
   #messageRecords = new WeakMap()
   /** @type {Set<string>} */
   #scheduledRecords = new Set()
-  /** @type {Map<string, Array<{ key: string, message: any }>>} */
+  /** @type {Map<string, { entries: Map<string, any>, nextKey?: string, retry?: ReturnType<typeof setTimeout> }>} */
   #overflow = new Map()
   /** @type {Set<string>} */
   #warnedRecords = new Set()
@@ -478,8 +485,17 @@ export class ILinkTransport {
    * @param {(message: any) => Promise<void>} onMessage
    */
   async start(onMessage) {
+    if (this.#stopping) {
+      const generation = this.#stopGeneration
+      await this.#stopping
+      if (generation !== this.#stopGeneration) return
+    }
     if (this.running) return
     this.running = true
+    this.#sessionExpired = false
+    this.#sendQueue.start()
+    this.#lifetime = new AbortController()
+    const { signal } = this.#lifetime
     this.abort = new AbortController()
     this.#scheduler = createInboundScheduler({
       onMessage: (message) => this.#runPersisted(message, onMessage),
@@ -494,19 +510,13 @@ export class ILinkTransport {
     // may already have produced files, commands, or remote side effects.
     this.#attemptRecovery()
 
-    // Best-effort startup notification; a failure here must not block polling.
-    // Bounded: the vendor's own timeout is cleared the moment response HEADERS
-    // arrive, so a server that stalls the body leaves notifyStart pending
-    // FOREVER — and start() awaits it before arming the loop, which would keep
-    // the whole transport dead (no poll, no watchdog) against exactly the kind
-    // of server this file's watchdog exists for. Race it with a deadline; a
-    // lost race just skips the notification.
-    const notified = this.#notifyStart({ baseUrl: this.baseUrl, token: this.token })
-    const notifyDeadline = deadline(this.longPollTimeoutMs * 2 + 10_000).then(() => 'deadline')
-    const outcome = await Promise.race([notified.then(() => 'notified', (error) => { this.log(`notifyStart failed (continuing): ${String(error)}`); return 'notified' }), notifyDeadline])
-    if (outcome === 'deadline') {
-      this.log(`notifyStart did not answer within ${this.longPollTimeoutMs * 2 + 10_000}ms (headers arrived, body never did); continuing without it`)
+    try {
+      await withDeadline(() => this.#notifyStart({ baseUrl: this.baseUrl, token: this.token }),
+        this.longPollTimeoutMs * 2 + 10_000, signal)
+    } catch (error) {
+      if (!signal.aborted) this.log(`notifyStart failed (continuing): ${String(error)}`)
     }
+    if (signal.aborted) return
     // Even with the catch above, an escape from a future edit must degrade to a
     // log line, never to an unhandled rejection: the host treats one as fatal.
     this.loopPromise = this.#loop().catch((error) => {
@@ -548,42 +558,23 @@ export class ILinkTransport {
     let consecutiveFailures = 0
     while (this.running && !this.abort.signal.aborted) {
       if (this.#recoveryBlocked && !this.#attemptRecovery()) {
-        await interruptibleSleep(RETRY_DELAY_MS, () => this.running)
+        await interruptibleSleep(RETRY_DELAY_MS, this.#lifetime.signal)
         continue
       }
-      let buf = loadGetUpdatesBuf(this.syncBufPath)
-      // The vendor's own timeout only covers the fetch() call — it is cleared
-      // the moment response HEADERS arrive, and `res.text()` (the body read)
-      // has no deadline of its own. A server that sends headers and then
-      // stalls the body leaves getUpdates pending forever: the loop hangs on
-      // one dead request, sync stops advancing, and the phone shows "cannot
-      // reach openclaw" while the TCP connection itself looks ESTABLISHED
-      // (observed 2026-10-16 21:05–21:17: no log line, no sync progress, one
-      // frozen TLS connection). This watchdog is the hard outer bound: if one
-      // poll round takes longer than the long-poll window plus margin, the
-      // request is aborted underneath and the round counts as a failure so the
-      // existing retry/backoff machinery runs.
+      const buf = loadGetUpdatesBuf(this.syncBufPath)
+      // Keep an independent outer bound even when the HTTP client has its
+      // own deadline. A stalled implementation may ignore cancellation.
       const pollDeadlineMs = this.pollDeadlineMs
-      let expirePoll
-      const pollExpired = new Promise((_, reject) => { expirePoll = reject })
-      const pollWatchdog = setTimeout(() => {
-        this.abort.abort()
-        expirePoll(new Error('getUpdates watchdog deadline exceeded'))
-      }, pollDeadlineMs)
       let polled
       try {
-        polled = await Promise.race([
-          this.getUpdatesImpl({
-            baseUrl: this.baseUrl,
-            token: this.token,
-            get_updates_buf: buf ?? '',
-            timeoutMs: this.longPollTimeoutMs,
-            abortSignal: this.abort.signal,
-          }),
-          pollExpired,
-        ])
+        polled = await withDeadline(() => this.getUpdatesImpl({
+          baseUrl: this.baseUrl,
+          token: this.token,
+          get_updates_buf: buf ?? '',
+          timeoutMs: this.longPollTimeoutMs,
+          abortSignal: this.abort.signal,
+        }), pollDeadlineMs, this.#lifetime.signal, () => this.abort.abort())
       } catch (error) {
-        clearTimeout(pollWatchdog)
         // This is the whole crash class (issue #3): a rejection here used to
         // escape #loop, so `loopPromise` rejected — stop() then awaited a
         // rejected promise and the unhandled rejection took the DSH host with
@@ -598,14 +589,12 @@ export class ILinkTransport {
         this.errLog(`getUpdates threw (${classified.type}): ${classified.description}`)
         if (consecutiveFailures >= MAX_CONSECUTIVE_FAILURES) {
           this.errLog(`getUpdates failed ${consecutiveFailures} times; backing off ${BACKOFF_DELAY_MS}ms`)
-          await interruptibleSleep(BACKOFF_DELAY_MS, () => this.running)
+          await interruptibleSleep(BACKOFF_DELAY_MS, this.#lifetime.signal)
           consecutiveFailures = 0
         } else {
-          await interruptibleSleep(RETRY_DELAY_MS, () => this.running)
+          await interruptibleSleep(RETRY_DELAY_MS, this.#lifetime.signal)
         }
         continue
-      } finally {
-        clearTimeout(pollWatchdog)
       }
       // getUpdates swallows AbortError and returns an empty `{ret:0}` (vendor
       // treats a long-poll timeout and an external abort as the same normal
@@ -620,10 +609,10 @@ export class ILinkTransport {
         consecutiveFailures += 1
         if (consecutiveFailures >= MAX_CONSECUTIVE_FAILURES) {
           this.errLog(`getUpdates failed ${consecutiveFailures} times; backing off ${BACKOFF_DELAY_MS}ms`)
-          await interruptibleSleep(BACKOFF_DELAY_MS, () => this.running)
+          await interruptibleSleep(BACKOFF_DELAY_MS, this.#lifetime.signal)
           consecutiveFailures = 0
         } else {
-          await interruptibleSleep(RETRY_DELAY_MS, () => this.running)
+          await interruptibleSleep(RETRY_DELAY_MS, this.#lifetime.signal)
         }
         continue
       }
@@ -642,7 +631,6 @@ export class ILinkTransport {
           this.#sessionExpired = resp.errcode === SESSION_EXPIRED_ERRCODE
           throw new SessionRejectedError(resp.errcode, resp.errmsg)
         }
-        consecutiveFailures = 0
         // Honour a server-directed shorter poll interval.
         if (typeof resp.longpolling_timeout_ms === 'number' && resp.longpolling_timeout_ms > 0) {
           this.longPollTimeoutMs = resp.longpolling_timeout_ms
@@ -660,14 +648,17 @@ export class ILinkTransport {
           } else if (record.status === 'started' || record.status === 'uncertain') {
             this.errLog(`message ${message.id || '(no id)'} is already ${record.status} in the inbound ledger; not replaying it`)
           } else {
-            this.errLog(`message ${message.id || '(no id)'} has an unreadable inbound ledger record; not replaying it`)
+            throw new Error('inbound ledger record is unreadable; keeping previous cursor')
           }
         }
-        // Every accepted message is fsynced above. Only now is it safe to
-        // tell the server that this batch has been consumed.
+        // Every accepted message is fsynced above. Keep the vendor's on-disk
+        // format and compatibility reader, but never truncate a live cursor.
         if (typeof resp.get_updates_buf === 'string' && resp.get_updates_buf !== buf) {
-          saveGetUpdatesBuf(this.syncBufPath, resp.get_updates_buf)
+          const saved = atomicWriteJson(this.syncBufPath, { get_updates_buf: resp.get_updates_buf },
+            { mode: 0o600, durable: true, indent: 0, warn: this.errLog })
+          if (!saved) throw new Error('could not persist iLink cursor; keeping previous cursor')
         }
+        consecutiveFailures = 0
         for (const record of staged) {
           // Hand off after the cursor write. The scheduler keeps
           // per-conversation order while `/cancel` can still jump the queue.
@@ -682,6 +673,7 @@ export class ILinkTransport {
         // the level that reaches the GUI log, and stop polling.
         if (error instanceof SessionRejectedError) {
           this.#sessionExpired = error.sessionExpired
+          this.#sendQueue.stop()
           this.errLog(
             error.sessionExpired
               ? 'the Weixin session has expired; messaging is stopped until you log in again (run bin/login.js, then reload)'
@@ -702,10 +694,10 @@ export class ILinkTransport {
         consecutiveFailures += 1
         if (consecutiveFailures >= MAX_CONSECUTIVE_FAILURES) {
           this.errLog(`getUpdates failed ${consecutiveFailures} times; backing off ${BACKOFF_DELAY_MS}ms`)
-          await interruptibleSleep(BACKOFF_DELAY_MS, () => this.running)
+          await interruptibleSleep(BACKOFF_DELAY_MS, this.#lifetime.signal)
           consecutiveFailures = 0
         } else {
-          await interruptibleSleep(RETRY_DELAY_MS, () => this.running)
+          await interruptibleSleep(RETRY_DELAY_MS, this.#lifetime.signal)
         }
       }
     }
@@ -739,7 +731,7 @@ export class ILinkTransport {
           record,
           `message ${message.id || '(no id)'} remains durably queued because its started marker could not be persisted; retrying in ${delay}ms without running the handler`,
         )
-        await interruptibleSleep(delay, () => this.running)
+        await interruptibleSleep(delay, this.#lifetime.signal)
         if (!this.running) return
       }
     }
@@ -768,32 +760,29 @@ export class ILinkTransport {
     if (this.pendingStore.complete(record.key) !== true) {
       throw new Error('inbound handler finished but its completion marker could not be persisted')
     }
-    this.#warnedRecords.delete(record.key)
   }
 
   /** @param {{ key: string, message: any }} record */
   #scheduleRecord(record) {
-    if (this.#scheduledRecords.has(record.key)) return
-    // A `/cancel` has to jump both the scheduler's chain and any durable
-    // overflow items, exactly as it jumped the in-memory queue before.
+    if (!this.running || this.#scheduledRecords.has(record.key)) return
     if (this.#bypassQueue(record.message)) {
       this.#dispatchRecord(record)
       return
     }
     const conversationId = String(record.message?.conversationId ?? '')
-    const overflow = this.#overflow.get(conversationId)
-    if (overflow !== undefined && overflow.length > 0) {
-      if (this.#appendOverflow(record, conversationId)) {
-        this.#warnOnce(
-          record,
-          `message ${record.message?.id || '(no id)'} remains durably queued for ${conversationId || '(no conversation)'}; it will retry when that conversation has capacity`,
-        )
-      }
-      this.#flushOverflow(conversationId)
+    let overflow = this.#overflow.get(conversationId)
+    if (!overflow) {
+      if (this.#dispatchRecord(record)) return
+      overflow = { entries: new Map() }
+      this.#overflow.set(conversationId, overflow)
+    }
+    if (overflow.nextKey !== undefined || overflow.entries.has(record.key)) return
+    if (overflow.entries.size >= OVERFLOW_PAGE_SIZE) {
+      overflow.nextKey = record.key
+      this.errLog('inbound memory queue full; additional messages will resume from the pending ledger')
       return
     }
-    if (this.#dispatchRecord(record)) return
-    this.#appendOverflow(record, conversationId)
+    overflow.entries.set(record.key, record)
     this.#warnOnce(
       record,
       `message ${record.message?.id || '(no id)'} remains durably queued for ${conversationId || '(no conversation)'}; it will retry when that conversation has capacity`,
@@ -809,40 +798,54 @@ export class ILinkTransport {
       this.#scheduledRecords.delete(record.key)
       return false
     }
-    void run.then(
-      () => this.#scheduledRecords.delete(record.key),
-      () => this.#scheduledRecords.delete(record.key),
-    )
-    return true
-  }
-
-  /** @param {{ key: string, message: any }} record @param {string} conversationId */
-  #appendOverflow(record, conversationId) {
-    const queue = this.#overflow.get(conversationId) ?? []
-    if (!queue.some((entry) => entry.key === record.key)) {
-      queue.push({ key: record.key, message: record.message })
-      this.#overflow.set(conversationId, queue)
-      return true
+    const release = () => {
+      this.#scheduledRecords.delete(record.key)
+      this.#warnedRecords.delete(record.key)
     }
-    return false
+    void run.then(release, release)
+    return true
   }
 
   /** @param {string} conversationId */
   #flushOverflow(conversationId) {
-    if (!this.running) return
-    const queue = this.#overflow.get(conversationId)
-    if (queue === undefined || queue.length === 0) {
-      this.#overflow.delete(conversationId)
-      return
-    }
-    while (queue.length > 0) {
-      const head = queue[0]
+    const overflow = this.#overflow.get(conversationId)
+    if (!this.running || !overflow || overflow.retry) return
+    while (this.running) {
+      if (!overflow.entries.size && overflow.nextKey !== undefined) {
+        // recover() returns queued records in durable sequence order. Start
+        // at the spill boundary so a previously released claim isn't run again.
+        try {
+          const { queued } = this.pendingStore.recover()
+          const start = queued.findIndex((item) => item.key === overflow.nextKey)
+          if (start < 0) throw new Error('missing inbound overflow boundary')
+          overflow.nextKey = undefined
+          for (let i = start; i < queued.length; i++) {
+            const record = queued[i]
+            if (String(record.message?.conversationId ?? '') !== conversationId ||
+                this.#scheduledRecords.has(record.key) || this.#bypassQueue(record.message)) continue
+            if (overflow.entries.size === OVERFLOW_PAGE_SIZE) {
+              overflow.nextKey = record.key
+              break
+            }
+            overflow.entries.set(record.key, record)
+          }
+        } catch {
+          this.errLog('could not reload inbound overflow from the pending ledger; retrying')
+          overflow.retry = setTimeout(() => {
+            overflow.retry = undefined
+            this.#flushOverflow(conversationId)
+          }, RETRY_DELAY_MS)
+          return
+        }
+      }
+      const head = overflow.entries.values().next().value
+      if (!head) {
+        this.#overflow.delete(conversationId)
+        return
+      }
       if (!this.#dispatchRecord(head)) return
-      // Remove the entry that was actually dispatched by identity.
-      const dispatchedAt = queue.indexOf(head)
-      if (dispatchedAt >= 0) queue.splice(dispatchedAt, 1)
+      overflow.entries.delete(head.key)
     }
-    this.#overflow.delete(conversationId)
   }
 
   /** @param {{ key: string, message: any }} record @param {string} line */
@@ -852,39 +855,49 @@ export class ILinkTransport {
     this.errLog(line)
   }
 
-  /**
-   * Send one text reply, split into chunks by the caller.
-   * @param {any} message
-   */
+  // Reserve the FIFO position synchronously, before imports, validation or
+  // upload. Keep each result (including a typed vendor rejection) intact.
+  #runOutbound(job) {
+    return this.#sendQueue.run((permit, signal) => {
+      const post = async (send, prepare) => {
+        try {
+          let result
+          if (this.pacer === this.#sendQueue) {
+            result = await permit(send, prepare)
+          } else {
+            await this.pacer.acquire()
+            signal.throwIfAborted()
+            await prepare?.()
+            signal.throwIfAborted()
+            result = await send()
+          }
+          this.pacer.noteSuccess()
+          return result
+        } catch (error) {
+          if (!signal.aborted && error?.code !== 'invalid-file') this.pacer.noteFailure()
+          throw error
+        }
+      }
+      return job(post, signal)
+    })
+  }
+
+  /** Send one text reply, split into chunks by the caller. */
   async send(message) {
     const item = { type: MessageItemType.TEXT, text_item: { text: message.text ?? '' } }
-    // Pace every send, then tell the pacer what happened: three failures in a
-    // row arm the cooldown that stops a retry storm from becoming a send ban.
-    await this.pacer.acquire()
-    try {
-      await sendMessage({
-        baseUrl: this.baseUrl,
-        token: this.token,
-        body: this.#body({ conversationId: message.conversationId, item, contextToken: message.contextToken }),
-      })
-    } catch (error) {
-      this.pacer.noteFailure()
-      throw error
-    }
-    this.pacer.noteSuccess()
+    await this.#runOutbound((post) => post(() => sendMessage({
+      baseUrl: this.baseUrl,
+      token: this.token,
+      body: this.#body({ conversationId: message.conversationId, item, contextToken: message.contextToken }),
+    })))
   }
 
   /**
    * Upload one local file to the Weixin CDN and send it as an IMAGE, VIDEO or
    * FILE item, routed by MIME type.
    *
-   * This is the transport's half of the outbound-media seam: it owns the iLink
-   * credentials, the routing fields and the context-token echo, and delegates
-   * the decision (is this path allowed? is it a file? how big?) as well as the
-   * upload itself to `src/media/outbound.js`. Keeping the item construction here
-   * — rather than in the media layer — means FILE/IMAGE/VIDEO items go through
-   * the same `#body()` envelope as text, so they cannot drift apart on
-   * `message_type`, `message_state` or `context_token`.
+   * File validation remains in the media layer. The transport gates the
+   * caption and attachment separately, without interleaving another job.
    *
    * The context-token echo is mandatory for media too: iLink routes the reply
    * by it exactly as it does for text.
@@ -901,35 +914,20 @@ export class ILinkTransport {
    */
   async sendMedia({ filePath, conversationId, contextToken, cdnBaseUrl, text, caption, maxBytes, allowedDirs }) {
     const mediaCaption = caption ?? text
-    const outbound = this.outbound ?? await import('../media/outbound.js')
-    const { sendOutboundMedia, mediaSendOptions } = outbound
-    const opts = mediaSendOptions({
-      baseUrl: this.baseUrl,
-      token: this.token,
-      accountId: this.accountId,
-    })
-    // One media call is two server-side sends when a caption is present (the
-    // caption goes as its own text item first), but the pacer gates the pair
-    // as a unit: both go out inside this one acquire, and a failure is
-    // reported once. Media is the heavier half of a reply, so counting it
-    // matters for the rolling ban threshold.
-    await this.pacer.acquire()
-    let result
-    try {
-      const mediaParams = {
+    const result = await this.#runOutbound(async (post, signal) => {
+      const outbound = this.outbound ?? await import('./paced-media.js')
+      signal.throwIfAborted()
+      const params = {
         filePath, maxBytes, allowedDirs,
         to: conversationId,
         contextToken: contextToken ?? this.#fallbackContextToken(),
         cdnBaseUrl: cdnBaseUrl ?? this.cdnBaseUrl,
-        opts,
+        opts: outbound.mediaSendOptions({ baseUrl: this.baseUrl, token: this.token, accountId: this.accountId }),
         ...(mediaCaption === undefined || mediaCaption === '' ? {} : { text: mediaCaption }),
       }
-      result = await sendOutboundMedia(mediaParams)
-    } catch (error) {
-      this.pacer.noteFailure()
-      throw error
-    }
-    this.pacer.noteSuccess()
+      if (this.outbound) return post(() => outbound.sendOutboundMedia(params))
+      return outbound.sendPacedMedia(params, post, signal)
+    })
     // The response records server acceptance, not delivery to the phone.
     const server = typeof result.ret === 'number' ? ` (server ret=${result.ret}${result.errmsg ? `, errmsg=${result.errmsg}` : ''}${result.server_message_id === undefined ? '' : `, server_message_id=${result.server_message_id}`})` : ''
     this.log(`sent ${result.kind} media ${filePath} to ${conversationId}${server}`)
@@ -1018,7 +1016,7 @@ export class ILinkTransport {
    * selects the peer.
    */
   async setTyping(active, conversationId) {
-    if (!this.typingTicket) return
+    if (!this.typingTicket || this.#lifetime.signal.aborted) return
     try {
       await sendTyping({
         baseUrl: this.baseUrl,
@@ -1034,32 +1032,31 @@ export class ILinkTransport {
     }
   }
 
-  async stop() {
-    if (!this.running) return
+  stop() {
+    this.#stopGeneration++
+    if (this.#stopping) return this.#stopping
+    const notify = this.running
     this.running = false
+    this.#lifetime.abort()
     this.abort.abort()
+    const sending = this.#sendQueue.stop()
+    this.#stopping = this.#finishStop(notify, sending).finally(() => { this.#stopping = undefined })
+    return this.#stopping
+  }
+
+  async #finishStop(notify, sending) {
+    // No new work can enter. Requests already on the wire must retain their
+    // own success/uncertain outcome before a replacement transport takes over.
+    await Promise.allSettled([this.loopPromise, sending, this.#scheduler?.drain()])
+    this.#scheduler = undefined
+    for (const overflow of this.#overflow.values()) clearTimeout(overflow.retry)
+    this.#overflow.clear()
+    this.#scheduledRecords.clear()
+    this.#warnedRecords.clear()
+    if (!notify) return
     try {
-      await this.loopPromise
-    } catch {
-      // The loop swallows its own errors; nothing to propagate.
-    }
-    // The loop no longer awaits handlers, so a turn started a moment ago is
-    // still running: wait for it, exactly as the old `await dispatchMessage`
-    // made stop() wait. Skipping this would let a disposed plugin keep sending
-    // replies for a session it no longer owns.
-    try {
-      await this.#scheduler?.drain()
-    } catch {
-      // Handler errors are already reported by the scheduler's own boundary.
-    }
-    try {
-      // Bounded for the same reason as notifyStart in start(): the vendor's
-      // timeout is cleared at headers, so a body-stalling server would hang
-      // shutdown forever. Best-effort either way.
-      await Promise.race([
-        this.#notifyStop({ baseUrl: this.baseUrl, token: this.token }),
-        deadline(this.longPollTimeoutMs * 2 + 10_000),
-      ])
+      await withDeadline(() => this.#notifyStop({ baseUrl: this.baseUrl, token: this.token }),
+        this.longPollTimeoutMs * 2 + 10_000)
     } catch {
       // Shutting down; a failed notification is not actionable.
     }
