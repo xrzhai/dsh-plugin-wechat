@@ -23,13 +23,13 @@ test('text budget evicts the least recently read file and bypasses oversized tex
   const file = fixture(t)
   const text = '字'.repeat(256 * 1024)
   for (const name of ['a', 'b', 'c', 'd', 'e']) fs.writeFileSync(file(name), text)
-  fs.writeFileSync(file('large'), text + 'x')
+  fs.writeFileSync(file('large'), text + text + 'x')
   const reads = t.mock.method(fs, 'readFileSync')
   for (const name of ['a', 'b', 'c', 'd', 'a', 'e', 'a', 'b']) {
     assert.equal(readTextFileCached(file(name)), text)
   }
   assert.equal(reads.mock.callCount(), 6)
-  for (let i = 0; i < 2; i++) assert.equal(readTextFileCached(file('large')), text + 'x')
+  for (let i = 0; i < 2; i++) assert.equal(readTextFileCached(file('large')), text + text + 'x')
   assert.equal(readTextFileCached(file('a')), text)
   assert.equal(reads.mock.callCount(), 8)
   clearTextFileCache(file('b'))
@@ -39,6 +39,35 @@ test('text budget evicts the least recently read file and bypasses oversized tex
   clearTextFileCache()
   for (const name of ['b', 'd', 'e', 'a', 'b']) readTextFileCached(file(name))
   assert.equal(reads.mock.callCount(), 13)
+})
+
+test('a 384 KiB hot file is read once, statted each time and shares the budget with small files', t => {
+  const file = fixture(t)
+  const large = 'x'.repeat(384 * 1024)
+  for (const name of ['first', 'second', 'third']) fs.writeFileSync(file(name), large)
+  fs.writeFileSync(file('config'), '{}')
+  const reads = t.mock.method(fs, 'readFileSync')
+  const stats = t.mock.method(fs, 'statSync')
+  readTextFileCached(file('config'))
+  for (let i = 0; i < 64; i++) assert.equal(readTextFileCached(file('first')), large)
+  assert.equal(reads.mock.callCount(), 2)
+  assert.equal(stats.mock.callCount(), 65)
+  for (const name of ['second', 'third', 'first', 'config']) readTextFileCached(file(name))
+  assert.equal(reads.mock.callCount(), 5)
+  // A same-size replacement still invalidates the large slot.
+  fs.writeFileSync(file('replace'), 'y'.repeat(large.length))
+  fs.renameSync(file('replace'), file('first'))
+  assert.equal(readTextFileCached(file('first'))[0], 'y')
+  assert.equal(reads.mock.callCount(), 6)
+})
+
+test('large entries consume the same two MiB as all other text', t => {
+  const file = fixture(t)
+  for (const name of ['a', 'b', 'c']) fs.writeFileSync(file(name), 'x'.repeat(256 * 1024))
+  fs.writeFileSync(file('large'), 'x'.repeat(512 * 1024))
+  const reads = t.mock.method(fs, 'readFileSync')
+  for (const name of ['a', 'b', 'c', 'large', 'b', 'c', 'large', 'a']) readTextFileCached(file(name))
+  assert.equal(reads.mock.callCount(), 5)
 })
 
 test('an authorization read sees equal-length replacements, invalid state, deletion and restoration', t => {
