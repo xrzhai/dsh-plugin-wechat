@@ -5,6 +5,7 @@
 // of wiring they have nothing to do with. The dependencies they used to reach
 // for through module-scope `let`s (outbox and logger) are
 // injected once at setup through configureOutbound.
+import { sendFailure } from './message/outbox.js'
 import { channelFor } from './channel.js'
 import { chunkText } from './message/chunker.js'
 import { markdownToPlainText, resolveMarkdownMode } from './message/markdown.js'
@@ -17,12 +18,14 @@ const runtime = {
   // Where long code blocks are written before they are sent as attachments.
   snippetsDir: '',
   warn: () => {},
+  log: () => {},
 }
 
 /** Hand the send path its outbox, snippet directory and logger. */
 export function configureOutbound(deps = {}) {
   if ('outbox' in deps) runtime.outbox = deps.outbox
   if ('snippetsDir' in deps) runtime.snippetsDir = deps.snippetsDir
+  if (typeof deps.log === 'function') runtime.log = deps.log
   if (typeof deps.warn === 'function') runtime.warn = deps.warn
 }
 
@@ -36,17 +39,47 @@ export function configureOutbound(deps = {}) {
  *
  * @param {ILinkTransport} transport
  * @param {{ maxMessageLength: number, markdownMode?: 'strip'|'off', richContent?: boolean, codeFileThreshold?: number }} config
- * @param {{ conversationId: string, text: string, contextToken?: string, durable?: boolean }} message
+ * @param {{ conversationId: string, text: string, contextToken?: string, durable?: boolean, queueReceipt?: boolean, source?: string, prepareMedia?: Function, canSend?: () => boolean }} message
  *   `durable: false` marks a transient note (progress, timeout notice): if it
  *   fails it is dropped, never queued. Everything else defaults to durable.
+ * @returns {Promise<{status:'accepted'|'queued'|'uncertain'|'failed'|'skipped', acceptedChunks:number, queueId?:string}>}
+ *   Acceptance is by the API only. A queue id transfers ownership to the
+ *   outbox, including for uncertain sends. Failure to persist still rejects.
  */
 export async function sendChunked(transport, config, message) {
-  // SILENT is a host control reply, not a user-facing message. Ordinary and
-  // late replies share this boundary but bypass the spontaneous-turn filter.
-  // Check the whole raw body before splitting or retry enqueue;
-  // prose that merely mentions the marker must remain intact.
-  if (/^\[SILENT\]$/i.test((message.text ?? '').trim())) return
+  const { outbox, warn, log, snippetsDir } = runtime
+  const result = { status: 'skipped', acceptedChunks: 0 }
+  const source = message.source ?? 'reply'
+  if (/^\[SILENT\]$/i.test((message.text ?? '').trim())) return result
 
+  const send = async () => {
+    if (message.canSend && !message.canSend()) throw new Error('the originating account became unavailable for the reply')
+    // /outbox remains usable even when the queue cannot be read or drained.
+    const waiting = !message.queueReceipt && outbox?.hasPending?.(transport.accountId, message.conversationId)
+    if (waiting && message.durable === false) return
+    // Perform the media step under the same lock, before text. If the chat
+    // already has a backlog, keep file references in the queued text instead.
+    const media = await message.prepareMedia?.(waiting)
+    if (media?.sent.length) result.status = 'accepted'
+    if (media?.uncertain) result.mediaUncertain = true
+    const body = media ? { ...message, text: media.text } : message
+    await sendBody(transport, config, body, { outbox, warn, snippetsDir, waiting, result })
+    if (result.mediaUncertain) result.status = 'uncertain'
+  }
+  try {
+    if (outbox?.serialize) await outbox.serialize(transport.accountId, message.conversationId, send)
+    else await send()
+  } catch (error) {
+    result.status = result.status === 'uncertain' || result.mediaUncertain ? 'uncertain' : 'failed'
+    warn(`${source}: ${result.status}, not queued, acceptedChunks=${result.acceptedChunks}`)
+    throw Object.assign(new Error(error?.message ?? 'outbound failure', { cause: error }), { outcome: result })
+  }
+  const status = result.status === 'accepted' ? 'API accepted' : result.status
+  log(`${source}: ${status}${result.queueId ? ', persisted' : ''}, acceptedChunks=${result.acceptedChunks}`)
+  return result
+}
+
+async function sendBody(transport, config, message, delivery) {
   // Rich replies (C17). Weixin has one body kind — plain text — so the useful
   // move is not to "support Markdown" but to stop losing what Markdown carried:
   // a long code block becomes a real file attachment (indentation, language and
@@ -57,12 +90,12 @@ export async function sendChunked(transport, config, message) {
     : planRichContent(message.text ?? '', { codeFileChars: config.codeFileThreshold })
   const text = markdownToPlainText(plan.text, resolveMarkdownMode(config))
   const chunks = chunkText(text, config.maxMessageLength)
-  const sent = await sendTextChunks(transport, config, message, chunks, plan.files)
+  const sent = await sendTextChunks(transport, config, message, chunks, delivery, plan.files)
   if (sent && plan.files.length > 0) {
-    const failed = await sendSnippets(transport, message, plan.files, config)
+    const failed = await sendSnippets(transport, message, plan.files, config, delivery)
     if (failed.length > 0) {
       const fallback = snippetFallback(config, failed)
-      await sendTextChunks(transport, config, message, chunkText(fallback, config.maxMessageLength))
+      await sendTextChunks(transport, config, message, chunkText(fallback, config.maxMessageLength), delivery)
     }
   }
 }
@@ -74,55 +107,54 @@ function snippetFallback(config, files) {
 }
 
 /** Send exact chunks and persist only the unsent suffix, including code fallback. */
-async function sendTextChunks(transport, config, message, chunks, pendingFiles = []) {
-  for (let index = 0; index < chunks.length; index += 1) {
-    // Everything downstream of here talks to a Channel, not a transport: the
-    // shape of a text send lives in one place (src/channel.js) instead of being
-    // re-derived by every caller.
-    const channel = channelFor(transport)
-    const chunk = { conversationId: message.conversationId, text: chunks[index], contextToken: message.contextToken }
-    try {
-      await channel.sendText(chunk)
-    } catch (error) {
-      // A send that fails here used to lose the text forever: the model had
-      // already written it and nothing held a copy. Queue the exact unsent
-      // chunks, not their concatenation: the outbox retries them one by one and
-      // records progress after each success, so neither a retry nor a restart
-      // can resend the successful prefix or create one oversized message.
-      const pendingChunks = chunks.slice(index)
-      if (pendingFiles.length > 0) {
-        pendingChunks.push(...chunkText(snippetFallback(config, pendingFiles), config.maxMessageLength))
-      }
-      const pending = pendingChunks.join('')
-      // Ephemeral sends (progress notes, "still working" lines) must never
-      // become durable dead letters: a "running: pwsh (13m)" note retried an
-      // hour later is noise at best, and it rides an inbound context token that
-      // iLink has long since stopped accepting (issue #21). `durable: false`
-      // turns a failed ephemeral send into one logged drop instead of a row in
-      // outbox.json that can never be delivered.
-      if (message.durable === false) {
-        runtime.warn(`ephemeral send failed (${String(error?.message ?? error)}); dropped ${pending.length} chars`)
-        return false
-      }
-      if (runtime.outbox !== undefined) {
-        runtime.outbox.enqueue({
-          accountId: transport.accountId,
-          conversationId: message.conversationId,
-          text: pending,
-          segments: pendingChunks,
-          deliveryUncertain: error?.deliveryUncertain === true,
-          contextToken: message.contextToken,
-          maxMessageLength: config.maxMessageLength,
+async function sendTextChunks(transport, config, message, chunks, delivery, pendingFiles = []) {
+  const { outbox, warn, waiting, result } = delivery
+  let index = 0
+  let failure
+  if (!waiting) {
+    for (; index < chunks.length; index++) {
+      try {
+        await channelFor(transport).sendText({
+          conversationId: message.conversationId, text: chunks[index], contextToken: message.contextToken,
         })
-
-        const action = error?.deliveryUncertain === true ? 'parked for manual review' : 'queued for retry'
-        runtime.warn(`send failed (${String(error?.message ?? error)}); ${action} (${pending.length} chars)`)
-        return false
+        result.acceptedChunks++
+        result.status = 'accepted'
+      } catch (error) {
+        failure = sendFailure(error)
+        result.status = failure.uncertain ? 'uncertain' : 'failed'
+        if (message.durable === false) {
+          warn(`ephemeral send ${result.status} (${failure.reason}), dropped unsent suffix`)
+          return false
+        }
+        if (!outbox) throw error
+        break
       }
-      throw error
     }
+    if (!failure) return true
   }
-  return true
+
+  const segments = chunks.slice(index)
+  if (pendingFiles.length) {
+    segments.push(...chunkText(snippetFallback(config, pendingFiles), config.maxMessageLength))
+  }
+  if (!segments.length) return false
+  result.queueId = outbox.enqueue({
+    accountId: transport.accountId,
+    conversationId: message.conversationId,
+    text: segments.join(''),
+    segments,
+    failure,
+    deliveryUncertain: failure?.uncertain === true,
+    contextToken: message.contextToken,
+    maxMessageLength: config.maxMessageLength,
+  })
+  result.status = failure?.uncertain ? 'uncertain' : 'queued'
+  if (failure) {
+    result.manualOnly = failure.uncertain || failure.prepareFailed
+    const action = result.manualOnly ? 'manual retry required' : 'queued for retry'
+    warn(`send ${result.status} (${failure.reason}), ${action}, ${segments.length} pending chunk(s)`)
+  }
+  return false
 }
 
 /**
@@ -130,15 +162,14 @@ async function sendTextChunks(transport, config, message, chunks, pendingFiles =
  *
  * Return failed files so their unmodified bodies can be sent as text instead.
  */
-async function sendSnippets(transport, message, files, config) {
+async function sendSnippets(transport, message, files, config, { snippetsDir: dir, warn, result }) {
   const channel = channelFor(transport)
   if (channel === undefined || channel.capabilities?.media !== true) return files
-  const dir = runtime.snippetsDir
   if (dir === '') {
-    runtime.warn('rich reply produced snippet files but no snippet directory is configured')
+    warn('rich reply produced snippet files but no snippet directory is configured')
     return files
   }
-  const { written } = writeSnippets(files, dir, { warn: runtime.warn })
+  const { written } = writeSnippets(files, dir, { warn })
   const byName = new Map(written.map((file) => [file.name, file]))
   const failed = []
   for (const file of files) {
@@ -157,7 +188,9 @@ async function sendSnippets(transport, message, files, config) {
         contextToken: message.contextToken,
       })
     } catch (error) {
-      runtime.warn(`snippet ${file.name} could not be sent: ${String(error?.message ?? error)}`)
+      const failure = sendFailure(error)
+      if (failure.uncertain) result.mediaUncertain = true
+      warn(`snippet send: ${failure.reason}, falling back to text`)
       failed.push(file)
     }
   }

@@ -20,22 +20,17 @@
  */
 
 import { statePath } from '../state-layout.js'
+import fs from 'node:fs'
+import { createHash, randomUUID } from 'node:crypto'
 import path from 'node:path'
-import { atomicWriteJson, readJsonFile } from '../atomic.js'
+import { atomicWriteJson } from '../atomic.js'
 import { chunkText } from './chunker.js'
 
 /**
  * How long an inbound `context_token` is worth echoing.
  *
- * iLink issues the token with a ten-minute window (issue #9: a message received
- * at 15:44:25 was still accepted at 15:54:21 and refused at 15:54:37). The token
- * is what routes the reply; once it is too old the server answers
- * `prepare failed`, so retrying the same item can never succeed — it would just
- * burn the eight attempts and then park a message we know cannot be delivered.
- *
- * Eight minutes leaves a two-minute margin for clock skew and the send itself.
- * An item without a token is not subject to this: it sends on the conversation
- * path (or the typing-ticket fallback), which has no such window.
+ * Local routing heuristic inherited from #9. This is neither a Weixin delivery
+ * deadline nor evidence of why an individual request was refused.
  */
 export const CONTEXT_TOKEN_TTL_MS = 8 * 60_000
 
@@ -53,6 +48,35 @@ export const DEFAULT_OUTBOX_MAX_MESSAGE_LENGTH = 1_500
 
 const OUTBOX_SCHEMA_VERSION = 3
 
+// Never persist or log the raw server response. It may echo a token, a peer or
+// the reply itself. A routing rejection gives no safe new route for a timer.
+const PREPARE_FAILED = 'ret=-2 prepare failed'
+const legacyPrepareFailure = /^sendMessage ret=-2 errmsg=prepare failed\b/i
+export function sendFailure(error) {
+  const uncertain = error?.deliveryUncertain === true || error?.sendOutcome === 'uncertain'
+  const prepareFailed = error?.ret === -2 && typeof error.errmsg === 'string' && /\bprepare failed\b/i.test(error.errmsg)
+    || error?.ret === undefined && legacyPrepareFailure.test(error?.message)
+  const reason = prepareFailed ? PREPARE_FAILED
+    : Number.isSafeInteger(error?.ret) ? `ret=${error.ret}`
+    : uncertain ? 'delivery uncertain'
+    : error?.message === 'offline' ? 'offline' : 'send failed'
+  return { uncertain, prepareFailed, reason }
+}
+
+// Parked rows remain visible to /outbox and explicit retries. They must not
+// turn one lost acknowledgement or stale notification into a permanent fence.
+function parked(item) {
+  return item.deliveryUncertain === true || item.manualOnly === true || item.attempts >= MAX_ATTEMPTS
+}
+
+// A crash or a failed progress write after POST must not replay the old
+// segment automatically. The marker is empty. Hash the row id so even a
+// legacy or malformed id can never become a path or leak into a file name.
+function sendMarker(file, id, index) {
+  const key = createHash('sha256').update(id).digest('hex')
+  return `${file}.sending-${key}-${index}`
+}
+
 function normalizeMaxMessageLength(value) {
   const limit = Math.floor(Number(value))
   return Number.isFinite(limit) && limit > 0 ? limit : DEFAULT_OUTBOX_MAX_MESSAGE_LENGTH
@@ -63,7 +87,11 @@ function splitSegments(segments, maxMessageLength) {
 }
 
 function persistOutboxFile(file, value, { warn }) {
-  if (!atomicWriteJson(file, value, { warn })) throw new Error(`could not persist ${path.basename(file)}`)
+  if (!atomicWriteJson(file, value)) {
+    const message = `could not persist ${path.basename(file)}`
+    warn(message)
+    throw new Error(message)
+  }
   return true
 }
 
@@ -76,20 +104,30 @@ function persistOutboxFile(file, value, { warn }) {
  * queued rows; already queued rows remain bounded by the cap they were created
  * under, which is the only safe value available during a restart.
  */
-function normalizeOutboxItem(item) {
+function normalizeOutboxItem(item, version) {
   if (item === null || typeof item !== 'object') return undefined
-  if (typeof item.conversationId !== 'string') return undefined
+  if (![item.id, item.accountId, item.conversationId].every(value => typeof value === 'string' && value.length)) return undefined
+  if (item.contextToken !== undefined && typeof item.contextToken !== 'string') return undefined
+  for (const field of ['manualOnly', 'deliveryUncertain']) {
+    if (field in item && typeof item[field] !== 'boolean') return undefined
+  }
+  for (const field of ['attempts', 'createdAt', 'notBefore', 'nextSegment']) {
+    if (field in item && (!Number.isSafeInteger(item[field]) || item[field] < 0)) return undefined
+  }
+  if ('maxMessageLength' in item && (!Number.isSafeInteger(item.maxMessageLength) || item.maxMessageLength < 1)) return undefined
+  if ('lastError' in item && typeof item.lastError !== 'string') return undefined
+  if (version >= 3 && (!('nextSegment' in item) || !('segments' in item))) return undefined
   let sourceSegments
   if (Array.isArray(item.segments) && item.segments.length > 0 && item.segments.every((segment) => typeof segment === 'string')) {
     sourceSegments = [...item.segments]
-  } else if (typeof item.text === 'string') {
+  } else if (!('segments' in item) && typeof item.text === 'string') {
     sourceSegments = [item.text]
   } else {
     return undefined
   }
-  const candidateIndex = Number(item.nextSegment ?? 0)
-  const oldNextSegment = Number.isInteger(candidateIndex) && candidateIndex >= 0 ? candidateIndex : 0
-  if (oldNextSegment >= sourceSegments.length) return undefined
+  const oldNextSegment = item.nextSegment ?? 0
+  if (oldNextSegment > sourceSegments.length) return undefined
+  if (oldNextSegment === sourceSegments.length) return null // already acknowledged
   const maxMessageLength = normalizeMaxMessageLength(item.maxMessageLength)
   const segments = []
   let nextSegment = 0
@@ -98,11 +136,12 @@ function normalizeOutboxItem(item) {
     if (index < oldNextSegment) nextSegment += pieces.length
     segments.push(...pieces)
   }
-  // A crash after recording the final successful segment but before deleting
-  // the row must not replay the whole reply on restart.
-  if (nextSegment >= segments.length) return undefined
   return {
     ...item,
+    // Older builds kept the entire vendor error on retry. Recognise that exact
+    // failure too, without making a time-based guess about old reminders.
+    ...(legacyPrepareFailure.test(item.lastError)
+      ? { manualOnly: true, lastError: PREPARE_FAILED } : {}),
     text: typeof item.text === 'string' ? item.text : segments.join(''),
     segments,
     nextSegment,
@@ -122,21 +161,53 @@ export function outboxFile(stateRoot) {
  */
 export function readOutbox(stateRoot, { warn = () => {} } = {}) {
   const file = outboxFile(stateRoot)
-  return readJsonFile(file, {
-    warn,
-    version: OUTBOX_SCHEMA_VERSION,
-    fallback: () => ({ items: [] }),
-    migrate: (parsed) => ({
-      items: Array.isArray(parsed.items)
-        ? parsed.items.map(normalizeOutboxItem).filter((item) => item !== undefined)
-        : [],
-    }),
-    persist: (stamped) => persistOutboxFile(file, stamped, { warn }),
-  })
+  let raw
+  try {
+    raw = fs.readFileSync(file)
+  } catch (error) {
+    if (error.code === 'ENOENT') return { items: [] }
+    warn('outbox.json unreadable, refusing to overwrite')
+    throw new Error('could not read outbox.json', { cause: error })
+  }
+  let parsed
+  try {
+    parsed = JSON.parse(new TextDecoder('utf-8', { fatal: true }).decode(raw))
+  } catch { /* handled below, without logging a snippet of private JSON */ }
+  const version = parsed?.schemaVersion ?? 0
+  if (!Number.isSafeInteger(version) || version < 0 || version > OUTBOX_SCHEMA_VERSION) {
+    warn('unsupported outbox.json schema, refusing to overwrite')
+    throw new Error('unsupported outbox.json schema')
+  }
+  const rows = Array.isArray(parsed?.items) ? parsed.items : []
+  const counts = new Map()
+  for (const row of rows) counts.set(row?.id, (counts.get(row?.id) ?? 0) + 1)
+  const items = []
+  let invalid = 0
+  for (const row of rows) {
+    const item = counts.get(row?.id) === 1 ? normalizeOutboxItem(row, version) : undefined
+    if (item === undefined) invalid++
+    else if (item !== null) items.push(item)
+  }
+  const corrupt = !Array.isArray(parsed?.items) || invalid > 0
+  if (corrupt) {
+    // Keep the exact bytes, including malformed UTF-8. If preservation fails,
+    // abort before any migration, enqueue, flush or drop can replace the source.
+    const backup = `${file}.corrupt-${randomUUID()}`
+    try {
+      fs.writeFileSync(backup, raw, { flag: 'wx', mode: 0o600, flush: true })
+    } catch (error) {
+      warn('corrupt outbox.json: backup failed, refusing to overwrite')
+      throw new Error('could not preserve corrupt outbox.json', { cause: error })
+    }
+    warn(`corrupt outbox.json: original saved as ${path.basename(backup)}, recovered ${items.length} row(s), invalid ${invalid}`)
+  }
+  const store = { schemaVersion: OUTBOX_SCHEMA_VERSION, items }
+  if (corrupt || version < OUTBOX_SCHEMA_VERSION) persistOutboxFile(file, store, { warn })
+  return store
 }
 
 /**
- * Would sending this item with its stored context token be refused outright?
+ * Should the local routing policy stop using this stored token?
  *
  * Only items that actually carry a token are affected; the age is measured from
  * when it was queued, which is a slightly conservative stand-in for when the
@@ -181,9 +252,12 @@ export function createOutbox({ stateRoot, transportFor, warn = () => {}, log = (
    * one-segment input. The queue-time message cap is persisted so retries and
    * restarts keep the same boundary even if live configuration later changes.
    *
-   * @param {{ accountId: string, conversationId: string, text?: string, segments?: string[], contextToken?: string, maxMessageLength?: number, deliveryUncertain?: boolean }} entry
+   * @param {{ accountId: string, conversationId: string, text?: string, segments?: string[], contextToken?: string, maxMessageLength?: number, deliveryUncertain?: boolean, failure?: ReturnType<typeof sendFailure> }} entry
    */
   const enqueue = (entry) => {
+    if (![entry.accountId, entry.conversationId].every(value => typeof value === 'string' && value.length)) {
+      throw new TypeError('outbox entry requires an account and conversation')
+    }
     let sourceSegments
     if (Array.isArray(entry.segments) && entry.segments.length > 0 && entry.segments.every((segment) => typeof segment === 'string')) {
       sourceSegments = [...entry.segments]
@@ -198,25 +272,29 @@ export function createOutbox({ stateRoot, transportFor, warn = () => {}, log = (
     const store = readOutbox(stateRoot, { warn })
     const at = now()
     const item = {
-      id: `${at.toString(36)}-${Math.random().toString(36).slice(2, 8)}`,
+      id: randomUUID(),
       accountId: entry.accountId,
       conversationId: entry.conversationId,
       text: typeof entry.text === 'string' ? entry.text : segments.join(''),
       segments,
       nextSegment: 0,
       maxMessageLength,
-      ...(entry.contextToken ? { contextToken: entry.contextToken } : {}),
+      ...(typeof entry.contextToken === 'string' ? { contextToken: entry.contextToken } : {}),
       createdAt: at,
       attempts: 0,
       ...(entry.deliveryUncertain === true ? { deliveryUncertain: true } : {}),
+      ...(entry.failure?.prepareFailed ? { manualOnly: true } : {}),
       notBefore: at,
-      lastError: entry.deliveryUncertain === true ? 'delivery uncertain; manual retry required' : '',
+      lastError: entry.failure?.reason ?? (entry.deliveryUncertain === true ? 'delivery uncertain' : ''),
     }
     store.items.push(item)
     // Oldest first: the newest message is the one the user is waiting on.
-    while (store.items.length > MAX_ITEMS) store.items.shift()
+    if (store.items.length > MAX_ITEMS) {
+      store.items.splice(0, store.items.length - MAX_ITEMS)
+      warn('outbox: capacity reached, oldest pending messages evicted')
+    }
     save(store)
-    log(`outbox: queued ${store.items.length} undelivered message(s) for ${entry.conversationId}`)
+    log(`outbox: queued ${store.items.length} pending message(s)`)
     return item.id
   }
 
@@ -242,73 +320,130 @@ export function createOutbox({ stateRoot, transportFor, warn = () => {}, log = (
     return freshItem(id)
   }
 
+  // Direct sends and retries share the same per-chat critical section. Include
+  // the pending check, the whole multipart send and its durable suffix write.
+  const sending = new Map()
+  const serialize = (accountId, conversationId, task) => {
+    const key = JSON.stringify([accountId, conversationId])
+    const previous = sending.get(key) ?? Promise.resolve()
+    const result = previous.then(() => task(), () => task())
+    const release = () => { if (sending.get(key) === result) sending.delete(key) }
+    sending.set(key, result)
+    result.then(release, release)
+    return result
+  }
+  const hasPending = (accountId, conversationId) => pending().some(item => {
+    if (item.accountId !== accountId || item.conversationId !== conversationId) return false
+    if (!parked(item)) return true
+    // A manual retry may have reserved this row but still be waiting for an
+    // earlier timer pass. Don't let a new reply jump that explicit request.
+    for (const pass of passes.values()) {
+      const slot = pass.slots.get(item.id)
+      if (pass.force && slot && !slot.outcome) return true
+    }
+    return false
+  })
+
   let stopped = false
+  const attempt = async (id, slot, force) => {
+    let item = freshItem(id)
+    if (item === undefined) return
+    if (!force && parked(item)) return
+    if (!force && Number(item.notBefore ?? 0) > now()) {
+      return 'blocked'
+    }
+    item = withoutExpiredToken(id)
+    const transport = transportFor(item.accountId)
+    if (transport === undefined) {
+      updateItem(id, (current) => { current.lastError = 'no live transport' })
+      slot.outcome = 'unavailable'
+      return 'blocked'
+    }
+
+    // Until success is durably recorded, a request already waiting behind
+    // this pass must not replay a segment (even if the progress write throws).
+    slot.outcome = 'interrupted'
+    while (item !== undefined) {
+      if (stopped || transportFor(item.accountId) !== transport) break
+      const index = item.nextSegment
+      const marker = sendMarker(file, id, index)
+      try {
+        fs.writeFileSync(marker, '', { mode: 0o600, flag: 'wx', flush: true })
+      } catch (error) {
+        if (error.code !== 'EEXIST') {
+          warn('outbox: unable to record pending send, request not started')
+          throw new Error('could not record pending outbox send', { cause: error })
+        }
+        updateItem(id, current => {
+          current.deliveryUncertain = true
+          current.lastError = 'interrupted send, manual retry required'
+        })
+        warn('outbox: previous send interrupted, delivery uncertain, manual retry required')
+        fs.unlinkSync(marker)
+        // Even a forced pass that first detects the interruption must not
+        // guess whether a manual attempt in another process just succeeded.
+        slot.parked = true
+        slot.outcome = 'failed'
+        break
+      }
+      try {
+        await transport.send({
+          conversationId: item.conversationId,
+          type: 'text',
+          text: item.segments[index],
+          contextToken: item.contextToken,
+        })
+      } catch (error) {
+        const failure = sendFailure(error)
+        const failedAt = now()
+        updateItem(id, (current) => {
+          current.attempts = Number(current.attempts ?? 0) + 1
+          if (failure.uncertain) current.deliveryUncertain = true
+          if (failure.prepareFailed) current.manualOnly = true
+          current.lastError = failure.reason
+          current.notBefore = failedAt + retryDelayMs(current.attempts)
+          slot.parked = parked(current)
+        })
+        fs.unlinkSync(marker)
+        const action = slot.parked ? 'manual retry required' : 'retry deferred'
+        warn(`outbox: ${failure.reason}, segment ${index + 1}/${item.segments.length}, ${action}`)
+        slot.outcome = 'failed'
+        break
+      }
+
+      if (index === item.segments.length - 1) {
+        drop(id)
+        fs.unlinkSync(marker)
+        slot.outcome = 'sent'
+        break
+      }
+      const saved = updateItem(id, (current) => {
+        if (current.nextSegment === index) current.nextSegment = index + 1
+        delete current.deliveryUncertain
+        delete current.manualOnly
+        current.lastError = ''
+      })
+      fs.unlinkSync(marker)
+      // A drop during send must stop the suffix. Otherwise re-read progress,
+      // token age and transport before sending another segment (#109).
+      if (!saved) break
+      item = withoutExpiredToken(id)
+    }
+    return slot.outcome === 'sent' || slot.parked ? undefined : 'blocked'
+  }
+
   // A slot is shared only by overlapping requests that saw the same queue row.
   // Record the outcome once, even if a timer pass and a scoped retry both saw it.
   const runFlush = async ({ rows, matches, force }) => {
     const blocked = new Set()
-    for (const { id, chat, slot } of rows) {
+    for (const { id, accountId, conversationId, chat, slot } of rows) {
       if (blocked.has(chat)) continue
       if (slot.outcome) {
-        if (slot.outcome !== 'sent') blocked.add(chat)
+        if (slot.outcome !== 'sent' && !slot.parked) blocked.add(chat)
         continue
       }
-      let item = withoutExpiredToken(id)
-      if (item === undefined) continue
-      if (!force && (item.attempts >= MAX_ATTEMPTS || item.deliveryUncertain === true)) continue
-      if (!force && Number(item.notBefore ?? 0) > now()) {
-        blocked.add(chat)
-        continue
-      }
-      const transport = transportFor(item.accountId)
-      if (transport === undefined) {
-        updateItem(id, (current) => { current.lastError = 'no live transport' })
-        slot.outcome = 'unavailable'
-        blocked.add(chat)
-        continue
-      }
-
-      // Until success is durably recorded, a request already waiting behind
-      // this pass must not replay a segment (even if the progress write throws).
-      slot.outcome = 'interrupted'
-      while (item !== undefined) {
-        if (stopped || transportFor(item.accountId) !== transport) break
-        const index = item.nextSegment
-        try {
-          await transport.send({
-            conversationId: item.conversationId,
-            type: 'text',
-            text: item.segments[index],
-            contextToken: item.contextToken,
-          })
-        } catch (error) {
-          const failedAt = now()
-          updateItem(id, (current) => {
-            current.attempts = Number(current.attempts ?? 0) + 1
-            if (error?.deliveryUncertain === true) current.deliveryUncertain = true
-            current.lastError = String(error?.message ?? error)
-            current.notBefore = failedAt + retryDelayMs(current.attempts)
-          })
-          slot.outcome = 'failed'
-          break
-        }
-
-        const saved = updateItem(id, (current) => {
-          if (current.nextSegment === index) current.nextSegment = index + 1
-          delete current.deliveryUncertain
-          current.lastError = ''
-        })
-        if (index === item.segments.length - 1) {
-          if (saved) drop(id)
-          slot.outcome = 'sent'
-          break
-        }
-        // A drop during send must stop the suffix. Otherwise re-read progress,
-        // token age and transport before sending another segment (#109).
-        if (!saved) break
-        item = withoutExpiredToken(id)
-      }
-      if (slot.outcome !== 'sent') blocked.add(chat)
+      const outcome = await serialize(accountId, conversationId, () => attempt(id, slot, force))
+      if (outcome === 'blocked') blocked.add(chat)
     }
 
     const result = { sent: 0, failed: 0, remaining: readOutbox(stateRoot, { warn }).items.filter(matches).length }
@@ -316,7 +451,7 @@ export function createOutbox({ stateRoot, transportFor, warn = () => {}, log = (
       if (outcome === 'sent' || outcome === 'failed') result[outcome]++
       else if (outcome === 'unavailable' && force) result.unavailable = (result.unavailable ?? 0) + 1
     }
-    if (result.sent > 0) log(`outbox: delivered ${result.sent} queued message(s), ${result.remaining} still waiting`)
+    if (result.sent > 0) log(`outbox: API accepted ${result.sent} queued message(s), ${result.remaining} still waiting`)
     return result
   }
 
@@ -355,10 +490,10 @@ export function createOutbox({ stateRoot, transportFor, warn = () => {}, log = (
       }
       slot ??= {}
       slots.set(id, slot)
-      return { id, chat: JSON.stringify([accountId, conversationId]), slot }
+      return { id, accountId, conversationId, chat: JSON.stringify([accountId, conversationId]), slot }
     })
     const promise = tail.then(() => runFlush({ rows, matches, force })).finally(() => passes.delete(key))
-    passes.set(key, { slots, promise })
+    passes.set(key, { slots, promise, force })
     tail = promise.catch(() => {})
     return promise
   }
@@ -379,7 +514,7 @@ export function createOutbox({ stateRoot, transportFor, warn = () => {}, log = (
   const start = () => {
     stopped = false
     timer = setInterval(() => {
-      void flush().catch((error) => warn(`outbox flush failed: ${String(error?.message ?? error)}`))
+      void flush().catch(() => warn('outbox flush failed, check queue and transport availability'))
     }, FLUSH_INTERVAL_MS)
     timer.unref?.()
   }
@@ -389,6 +524,6 @@ export function createOutbox({ stateRoot, transportFor, warn = () => {}, log = (
     timer = undefined
   }
 
-  return { enqueue, flush, pending, drop, start, stop }
+  return { enqueue, flush, pending, drop, start, stop, serialize, hasPending }
 }
 
