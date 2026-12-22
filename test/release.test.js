@@ -254,6 +254,7 @@ function releaseFixture(t, { omitIndex = false } = {}) {
   )
   fs.writeFileSync(path.join(root, 'CHANGELOG.md'), `# Changelog\n\n- **${CURRENT_VERSION}** —— Fixture release.\n`)
   fs.copyFileSync(RELEASE_CLI, path.join(root, 'bin', 'release.mjs'))
+  fs.copyFileSync(path.join(sourceBin, 'lib', 'package-readme-links.mjs'), path.join(root, 'bin', 'lib', 'package-readme-links.mjs'))
   fs.copyFileSync(path.join(sourceBin, 'lib', 'profile-pin.mjs'), path.join(root, 'bin', 'lib', 'profile-pin.mjs'))
   fs.copyFileSync(path.join(sourceBin, 'lib', 'install-profile.mjs'), path.join(root, 'bin', 'lib', 'install-profile.mjs'))
   fs.writeFileSync(path.join(root, 'bin', 'install.mjs'), 'export {}\n')

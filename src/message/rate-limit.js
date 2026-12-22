@@ -14,8 +14,7 @@
  * it again immediately is exactly the behaviour that escalates a temporary
  * rejection into a ban.
  *
- * Everything here is best-effort protection, not a contract: the server may
- * still throttle, and the pacer never drops a message — it only delays.
+ * A full queue explicitly rejects new work so its caller can retain it.
  *
  * @module dsh-weixin/message/rate-limit
  */
@@ -39,80 +38,129 @@ export const DEFAULT_WINDOW_MAX = 15
 /** Failures in a row that arm the cooldown. */
 const FAILURE_THRESHOLD = 3
 
+/** Bound retained callbacks (including the head) even during a long cooldown. */
+export const DEFAULT_MAX_PENDING_SENDS = 32
+
+function sleep(ms, signal) {
+	return new Promise((resolve, reject) => {
+		const timer = setTimeout(() => {
+			signal.removeEventListener('abort', cancel)
+			resolve()
+		}, ms)
+		function cancel() {
+			clearTimeout(timer)
+			reject(signal.reason)
+		}
+		signal.addEventListener('abort', cancel, { once: true })
+	})
+}
+
 /**
- * Sequential gate for outbound sends.
- *
- * `acquire()` resolves when the caller may send: it waits out the remainder
- * of the interval since the previous send, waits out a rolling-window budget
- * that is close to the measured ban line, and during a cooldown it waits
- * (once, at the front of the queue) until the cooldown ends. Callers report
- * the outcome afterwards with {@link noteSuccess}/{@link noteFailure} so the
- * failure counter tracks reality even when sends are interleaved.
+ * One FIFO per account transport. Only the head can sleep or send. Hold its
+ * place through the result, so a third failure can stop an already queued
+ * fourth request. Each wire send takes a permit inside that slot.
  */
 export class OutboundPacer {
+	#queue = []
+	#controller = new AbortController()
+	#active
+
 	/**
-	 * @param {{ minIntervalMs?: number, cooldownMs?: number, windowMs?: number, windowMax?: number, log?: (line: string) => void, warn?: (line: string) => void, now?: () => number, sleep?: (ms: number) => Promise<void> }} [options]
-	 *   `now`/`sleep` are seams for tests; production uses the clock.
+	 * @param {{ minIntervalMs?: number, cooldownMs?: number, windowMs?: number, windowMax?: number, maxPending?: number, log?: (line: string) => void, warn?: (line: string) => void, now?: () => number, sleep?: (ms: number, signal: AbortSignal) => Promise<void> }} [options]
 	 */
 	constructor(options = {}) {
 		this.minIntervalMs = positiveOr(options.minIntervalMs, DEFAULT_SEND_INTERVAL_MS)
 		this.cooldownMs = positiveOr(options.cooldownMs, DEFAULT_COOLDOWN_MS)
 		this.windowMs = positiveOr(options.windowMs, DEFAULT_WINDOW_MS)
-		this.windowMax = positiveOr(options.windowMax, DEFAULT_WINDOW_MAX)
-		this.log = options.log ?? (() => {})
+		this.windowMax = Math.ceil(positiveOr(options.windowMax, DEFAULT_WINDOW_MAX))
+		this.maxPending = Math.ceil(positiveOr(options.maxPending, DEFAULT_MAX_PENDING_SENDS))
 		this.warn = options.warn ?? (() => {})
 		this.now = options.now ?? (() => Date.now())
-		this.sleep = options.sleep ?? ((ms) => new Promise((resolve) => setTimeout(resolve, ms)))
+		this.sleep = options.sleep ?? sleep
 		this.lastSendAt = -Infinity
 		this.consecutiveFailures = 0
 		this.cooldownUntil = 0
-		/** Send timestamps still inside the rolling window, oldest first. */
 		this.windowTimes = []
 	}
 
-	/**
-	 * Wait until the next send is allowed. Serialized by the transport (one
-	 * send at a time), so no internal queue is needed.
-	 */
-	async acquire() {
-		const now = this.now()
-		// `lastSendAt` starts at -Infinity so the very first send never waits:
-		// with the 0 default, a fresh pacer at t=0 would compute gap=0 and
-		// sleep a full interval before a message that has no history at all.
-		const gap = now - this.lastSendAt
-		if (gap >= 0 && gap < this.minIntervalMs) {
-			await this.sleep(this.minIntervalMs - gap)
-		}
-		// Rolling-window budget. The interval alone bounds the rate only as long
-		// as a reply is short: twenty chunks at the 1200ms floor still fit in
-		// 24s, which is exactly the burst the measured ban punishes. Once the
-		// window is full, wait until the oldest send ages out rather than
-		// dropping anything — the pacer delays, it never discards.
-		this.#pruneWindow()
-		if (this.windowTimes.length >= this.windowMax) {
-			const wait = this.windowTimes[0] + this.windowMs - this.now()
-			if (wait > 0) {
-				this.warn(`outbound send window is full (${this.windowTimes.length} sends in ${Math.round(this.windowMs / 1000)}s); waiting ${Math.ceil(wait / 1000)}s to stay under the send-ban threshold`)
-				await this.sleep(wait)
-			}
-			this.#pruneWindow()
-		}
-		const inCooldown = this.cooldownUntil - this.now()
-		if (inCooldown > 0) {
-			this.warn(`outbound send cooldown active for another ${Math.ceil(inCooldown / 1000)}s; waiting instead of sending into a throttled session`)
-			await this.sleep(inCooldown)
-		}
-		this.lastSendAt = this.now()
-		this.windowTimes.push(this.lastSendAt)
+	get pending() {
+		return this.#queue.length + Number(this.#active !== undefined)
 	}
 
-	/** Drop sends that have aged out of the window; the array stays small. */
-	#pruneWindow() {
-		const cutoff = this.now() - this.windowMs
-		// Timestamps are non-decreasing, so a single scan is enough.
-		let first = 0
-		while (first < this.windowTimes.length && this.windowTimes[first] <= cutoff) first += 1
-		if (first > 0) this.windowTimes = this.windowTimes.slice(first)
+	/** Standalone callers also reserve their permits in FIFO order. */
+	acquire() {
+		return this.run((permit) => permit())
+	}
+
+	/** @param {(permit: (send?: () => Promise<any>, prepare?: () => Promise<void>) => Promise<any>, signal: AbortSignal) => Promise<any>} operation */
+	run(operation) {
+		const { signal } = this.#controller
+		if (signal.aborted) return Promise.reject(signal.reason)
+		if (this.pending >= this.maxPending) {
+			return Promise.reject(Object.assign(new Error('outbound send queue is full'), { code: 'OUTBOUND_QUEUE_FULL' }))
+		}
+		return new Promise((resolve, reject) => {
+			this.#queue.push({ operation, resolve, reject })
+			this.#next()
+		})
+	}
+
+	#next() {
+		if (this.#active || !this.#queue.length) return
+		const { operation, resolve, reject } = this.#queue.shift()
+		const { signal } = this.#controller
+		const finish = (settle, value) => {
+			this.#active = undefined
+			settle(value)
+			this.#next()
+		}
+		this.#active = Promise.resolve().then(() => {
+			signal.throwIfAborted()
+			return operation((send, prepare) => this.#permit(signal, send, prepare), signal)
+		}).then(value => finish(resolve, value), error => finish(reject, error))
+	}
+
+	/** Cancel queued work and interrupt a pacing timer. An issued POST owns its outcome. */
+	stop() {
+		this.#controller.abort(new DOMException('outbound transport stopped', 'AbortError'))
+		for (const entry of this.#queue.splice(0)) entry.reject(this.#controller.signal.reason)
+		return this.#active
+	}
+
+	start() {
+		if (this.#controller.signal.aborted) this.#controller = new AbortController()
+	}
+
+	async #permit(signal, send, prepare) {
+		for (;;) {
+			signal.throwIfAborted()
+			const now = this.now()
+			while (this.windowTimes.length && this.windowTimes[0] <= now - this.windowMs) this.windowTimes.shift()
+			const windowEnd = this.windowTimes.length >= this.windowMax ? this.windowTimes[0] + this.windowMs : -Infinity
+			const until = Math.max(this.lastSendAt + this.minIntervalMs, windowEnd, this.cooldownUntil)
+			if (until <= now) {
+				// Validate/upload only after pacing. Timestamp the actual POST, so a
+				// slow upload can't consume the gap before the next message.
+				if (prepare) {
+					await prepare()
+					prepare = undefined
+					continue
+				}
+				// Do not yield between admission and starting the request. Stamp
+				// after synchronous request setup, before awaiting any network I/O.
+				try {
+					return send?.()
+				} finally {
+					this.lastSendAt = this.now()
+					this.windowTimes.push(this.lastSendAt)
+				}
+			}
+			if (until === this.cooldownUntil) this.warn(`outbound send cooldown active for another ${Math.ceil((until - now) / 1000)}s`)
+			else if (until === windowEnd) this.warn(`outbound send window is full; waiting ${Math.ceil((until - now) / 1000)}s`)
+			// A timer can wake early or a cooldown can be extended while asleep.
+			signal.throwIfAborted()
+			await this.sleep(Math.min(2_147_483_647, Math.ceil(until - now)), signal)
+		}
 	}
 
 	noteSuccess() {

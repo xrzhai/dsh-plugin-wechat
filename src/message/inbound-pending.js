@@ -19,10 +19,13 @@
 import crypto from 'node:crypto'
 import fs from 'node:fs'
 import path from 'node:path'
+import { setTimeout as sleep } from 'node:timers/promises'
 import { atomicWriteJson } from '../atomic.js'
 
 const SCHEMA_VERSION = 1
 const COMPLETED_LIMIT = 4096
+const RETRY_DELAYS_MS = [10, 30, 60]
+const RETRY_BUDGET_MS = 250
 
 // The gateway refused a queued message before processing or user-visible side effects.
 export const INBOUND_NOT_ACCEPTED = Symbol('inbound-not-accepted')
@@ -32,6 +35,20 @@ export class InboundPendingError extends Error {
   constructor(message) {
     super(message)
     this.name = 'InboundPendingError'
+  }
+}
+
+class LedgerReplacementDenied extends InboundPendingError {}
+
+function mayBeSharingConflict(file, error) {
+  // Windows also reports EPERM for a read-only target. Never retry that,
+  // a missing target, a symlink or a failure at a different write boundary.
+  if (process.platform !== 'win32' || error?.code !== 'EPERM' || error.syscall !== 'rename') return false
+  try {
+    const stat = fs.lstatSync(file)
+    return stat.isFile() && (stat.mode & 0o200) !== 0
+  } catch {
+    return false
   }
 }
 
@@ -98,12 +115,12 @@ export class InboundPendingStore {
     }
   }
 
-  #loadCompleted() {
+  #loadCompleted(required = false) {
     let text
     try {
       text = fs.readFileSync(this.ledgerPath, 'utf8')
     } catch (error) {
-      if (error?.code === 'ENOENT') return
+      if (!required && error?.code === 'ENOENT') return
       throw error
     }
     let parsed
@@ -158,33 +175,53 @@ export class InboundPendingStore {
     }
   }
 
-  #writeRecord(record) {
-    const written = atomicWriteJson(this.#recordPath(record.key), record, {
+  #persist(file, value, description) {
+    let denied = false
+    const written = atomicWriteJson(file, value, {
+      // #initialize established the private directory. Never implicitly
+      // re-create it with default permissions if it disappears mid-run.
+      createDirectory: false,
+      indent: 0,
       mode: 0o600,
       durable: true,
       warn: this.warn,
+      onRenameError: (error) => { denied = file === this.ledgerPath && mayBeSharingConflict(file, error) },
     })
-    if (!written) throw new InboundPendingError('inbound pending record could not be written durably')
+    if (denied) throw new LedgerReplacementDenied('inbound completed-message ledger replacement denied (EPERM)')
+    if (!written) throw new InboundPendingError(`inbound ${description} could not be written durably`)
+    // Windows chmod only toggles the read-only flag. The temporary file was
+    // already opened writable. Keep the exact owner-only mode on POSIX.
+    if (process.platform === 'win32') return
     try {
-      fs.chmodSync(this.#recordPath(record.key), 0o600)
+      fs.chmodSync(file, 0o600)
     } catch (error) {
       if (error?.code !== 'EPERM' && error?.code !== 'EACCES' && error?.code !== 'ENOSYS') throw error
     }
-    return written
   }
 
-  #writeCompleted(ids) {
-    const written = atomicWriteJson(this.ledgerPath, { schemaVersion: SCHEMA_VERSION, ids }, {
-      mode: 0o600,
-      durable: true,
-      warn: this.warn,
-    })
-    if (!written) throw new InboundPendingError('inbound completed-message ledger could not be written durably')
-    try {
-      fs.chmodSync(this.ledgerPath, 0o600)
-    } catch (error) {
-      if (error?.code !== 'EPERM' && error?.code !== 'EACCES' && error?.code !== 'ENOSYS') throw error
+  #writeRecord(record) {
+    this.#persist(this.#recordPath(record.key), record, 'pending record')
+  }
+
+  #recordCompletion(id) {
+    const previous = this.completed
+    // stage normally rejects duplicates. Preserve the original move-to-end
+    // behavior for retries after a failed unlink and legacy duplicate rows.
+    const duplicate = this.completedSet.has(id)
+    const ids = duplicate
+      ? previous.filter(value => value !== id)
+      : previous.slice(previous.length === COMPLETED_LIMIT ? 1 : 0)
+    ids.push(id)
+    this.#persist(this.ledgerPath, { schemaVersion: SCHEMA_VERSION, ids }, 'completed-message ledger')
+    // Only publish the new FIFO after fsync and rename. Rebuilding a 4096-item
+    // Set for every completion creates substantial short-lived garbage.
+    if (duplicate || this.completedSet.size !== previous.length) {
+      this.completedSet = new Set(ids)
+    } else {
+      if (previous.length === COMPLETED_LIMIT) this.completedSet.delete(previous[0])
+      this.completedSet.add(id)
     }
+    this.completed = ids
   }
 
   /**
@@ -249,18 +286,55 @@ export class InboundPendingStore {
     return true
   }
 
-  /** Persist completion before removing the pending record. */
-  complete(key) {
+  /**
+   * Persist completion before removing the pending record. Only the transport
+   * opts into asynchronous recovery and supplies a check for its lifetime.
+   * @param {string} key
+   * @param {{canRetry?: () => boolean}} [options]
+   * @returns {boolean | Promise<boolean>}
+   */
+  complete(key, { canRetry } = {}) {
     this.#initialize()
     const current = this.#readRecord(key)
     if (current.status !== 'ok') return false
-    const id = current.record.id
-    if (id !== '') {
-      const ids = [...this.completed.filter((value) => value !== id), id].slice(-COMPLETED_LIMIT)
-      this.#writeCompleted(ids)
-      this.completed = ids
-      this.completedSet = new Set(ids)
+    try {
+      return this.#finish(current.record)
+    } catch (error) {
+      if (!(error instanceof LedgerReplacementDenied) || !canRetry || current.record.state !== 'started') throw error
+      return this.#retryCompletion(current.record, canRetry, error)
     }
+  }
+
+  async #retryCompletion(original, canRetry, failure) {
+    // At most 100 ms scheduled sleep. Never start another write past 250 ms
+    // from the first denial. An in-progress synchronous fsync cannot be cut short.
+    const deadline = performance.now() + RETRY_BUDGET_MS
+    for (const delay of RETRY_DELAYS_MS) {
+      if (!canRetry() || performance.now() + delay >= deadline) break
+      await sleep(delay)
+      if (!canRetry() || performance.now() >= deadline) break
+      const current = this.#readRecord(original.key)
+      if (current.status !== 'ok' || current.record.state !== 'started' ||
+          current.record.id !== original.id || current.record.sequence !== original.sequence ||
+          current.record.stagedAt !== original.stagedAt || current.record.startedAt !== original.startedAt) {
+        throw new InboundPendingError('inbound claim changed while waiting to persist completion')
+      }
+      // Other conversations may have finished during the wait. Rebase from
+      // disk and commit synchronously, without a yield or a stale temp file.
+      this.#loadCompleted(true)
+      if (!canRetry() || performance.now() >= deadline) break
+      try {
+        return this.#finish(current.record)
+      } catch (error) {
+        if (!(error instanceof LedgerReplacementDenied)) throw error
+        failure = error
+      }
+    }
+    throw failure
+  }
+
+  #finish({ key, id }) {
+    if (id !== '') this.#recordCompletion(id)
     try {
       fs.unlinkSync(this.#recordPath(key))
     } catch (error) {

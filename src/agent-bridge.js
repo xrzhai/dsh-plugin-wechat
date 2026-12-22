@@ -20,6 +20,8 @@
  * @module dsh-weixin/agent-bridge
  */
 import { readAssistantReply, readSettledTurns, describePending } from './session-reader.js'
+import { lastEventSeq, sessionHead, sessionTail } from './session-tail.js'
+import { REMINDER_GRACE_MS } from './schedule-replay.js'
 import { CATALOG } from './i18n.js'
 import { redactSecrets } from './credentials.js'
 import { assertNoPendingInbox } from './session-host.js'
@@ -118,6 +120,7 @@ export function sessionIdFor(conversationId, accountId) {
 
 export class AgentBridge {
   #spontaneousTimer
+  #activePolls = new Set()
 
   /** @param {AgentBridgeOptions} options */
   constructor(options) {
@@ -195,7 +198,7 @@ export class AgentBridge {
      */
     this.workspacePromise = undefined
     this.#spontaneousTimer = setInterval(() => {
-      void this.#pollSpontaneous()
+      void this.#pollSpontaneous().catch(error => this.errLog(`session poll failed: ${redactSecrets(String(error))}`))
     }, this.spontaneousPollMs)
     this.#spontaneousTimer.unref?.()
   }
@@ -266,11 +269,11 @@ export class AgentBridge {
     // session the user believes is gone). Disposal is best-effort; the host
     // transcript stays on disk as an orphan, untouched.
     for (const sessionId of clearedSessions) {
+      this.attachPromises.delete(sessionId)
       const record = this.sessions.get(sessionId)
       if (record !== undefined) {
         this.sessions.delete(sessionId)
-        record.unconfirmed?.offClaim?.()
-        record.unconfirmed?.offDiscard?.()
+        this.#release(record)
         void Promise.resolve()
           .then(() => record.dispose())
           .catch((error) => this.errLog(`cleared session dispose failed: ${String(error)}`))
@@ -340,7 +343,7 @@ export class AgentBridge {
         attempted = true
         const out = await commands.execute(record.agent, '/compact', [], AbortSignal.timeout(120_000))
         if (out?.result) {
-          this.#checkpoint(record, this.#lastSeq(record.agent))
+          this.#checkpoint(record, lastEventSeq(record.agent.session))
           if (out.result.text !== null && out.result.text !== undefined) return out.result.text
           if (out.result.kind === 'success') return '已整理当前话题的前文。'
           this.errLog(`compact command failed for ${conversationId}: compact result kind=${String(out.result.kind ?? 'unknown')}`)
@@ -491,6 +494,7 @@ export class AgentBridge {
    * @param {string} [accountId] owning bot account; bare key when absent
    */
   async attach(conversationId, accountId, { restoreOnly = false } = {}) {
+    this.shutdown.signal.throwIfAborted()
     const sessionId = this.#activeSessionId(conversationId, accountId)
     const existing = this.sessions.get(sessionId)
     if (existing !== undefined) {
@@ -510,18 +514,26 @@ export class AgentBridge {
     const inflight = this.attachPromises.get(sessionId)
     if (inflight !== undefined) return inflight
 
-    const creation = this.#attachNew(sessionId, conversationId, accountId, restoreOnly)
+    const creation = this.#attachNew(sessionId, conversationId, accountId, restoreOnly).then(async record => {
+      try {
+        if (this.shutdown.signal.aborted || this.attachPromises.get(sessionId) !== creation) {
+          throw new Error('Session cleared while attaching')
+        }
+        this.#checkpoint(record)
+        this.sessions.set(sessionId, record)
+        this.sessionDispatcher.mount(record.agent)
+        return record
+      } catch (error) {
+        if (this.sessions.get(sessionId) === record) this.sessions.delete(sessionId)
+        await record.dispose()
+        throw error
+      }
+    })
     this.attachPromises.set(sessionId, creation)
     try {
-      const record = await creation
-      if (conversationId) {
-        record.conversationId = conversationId
-        if (accountId !== undefined) record.accountId = accountId
-      }
-      this.sessionDispatcher.mount(record.agent)
-      return record
+      return await creation
     } finally {
-      this.attachPromises.delete(sessionId)
+      if (this.attachPromises.get(sessionId) === creation) this.attachPromises.delete(sessionId)
     }
   }
 
@@ -598,18 +610,22 @@ export class AgentBridge {
       queue: [],
       cancelled: false,
       sessionId, conversationId, accountId,
-      lastDeliveredSeq: hasCheckpoint ? line.lastDeliveredSeq : this.#lastSeq(handle.agent),
+      lastDeliveredSeq: hasCheckpoint ? line.lastDeliveredSeq : undefined,
       deliveredTurns: new Set(Array.isArray(line?.deliveredTurns) ? line.deliveredTurns : []),
       spontaneousSending: false,
     }
-    this.#checkpoint(record)
-    this.sessions.set(sessionId, record)
-    // Resume can resurrect a session this plugin never filed (created by an
-    // earlier generation, before grouping existed), so those paths register
-    // here. A session created above is already filed; attaching twice would be
-    // harmless but would mean two registry writes per first message.
-    if (!created) await this.#register(sessionId, await this.#workspace())
-    return record
+    try {
+      // Capture the resume boundary before awaiting workspace registration.
+      // A reply appended during that await must stay on the live side.
+      const through = lastEventSeq(record.agent.session)
+      if (!hasCheckpoint) record.lastDeliveredSeq = through
+      else if (through > record.lastDeliveredSeq) record.replay = { through, cutoff: Date.now() - REMINDER_GRACE_MS }
+      if (!created) await this.#register(sessionId, await this.#workspace())
+      return record
+    } catch (error) {
+      await record.dispose()
+      throw error
+    }
   }
 
   async #create(sessionId, setup, agentOptions) {
@@ -720,7 +736,7 @@ export class AgentBridge {
     record.busy = true
     try {
       const createUserMessage = await loadCreateUserMessage()
-      const before = this.#lastSeq(record.agent)
+      const before = lastEventSeq(record.agent.session)
       this.#beginTurn(record, { accountId, conversationId, senderId })
       // followup() wakes the driver for a turn; inject() would only queue
       // context, and steer() would wait for the next step boundary.
@@ -781,7 +797,7 @@ export class AgentBridge {
     record.conversationId = entry.conversationId ?? conversationId
     if (entry.accountId !== undefined) record.accountId = entry.accountId
     if (entry.onSpontaneousReply !== undefined) record.onSpontaneousReply = entry.onSpontaneousReply
-    const before = this.#lastSeq(record.agent)
+    const before = lastEventSeq(record.agent.session)
     this.#beginTurn(record, {
       accountId: entry.accountId,
       conversationId: entry.conversationId ?? conversationId,
@@ -822,18 +838,26 @@ export class AgentBridge {
   // Persist their receipts with the contiguous cursor so restart neither
   // skips the gap nor replays an answer when that gap eventually closes.
   #checkpoint(record, seq = record.lastDeliveredSeq) {
+    if (record.released) return
     record.lastDeliveredSeq = Math.max(record.lastDeliveredSeq ?? -1, seq ?? -1)
+    if (record.replay && record.lastDeliveredSeq >= record.replay.through) record.replay = undefined
     this.lines.checkpoint?.(record.conversationId, record.accountId, record.sessionId ?? record.agent.session?.id,
       record.lastDeliveredSeq, record.deliveredTurns)
   }
 
-  #lastSeq(agent) {
-    const events = agent.session?.snapshotEvents?.() ?? []
-    let seq = -1
-    for (const event of events) {
-      if (typeof event?.seq === 'number' && event.seq > seq) seq = event.seq
+  #release(record) {
+    record.released = true
+    record.offInbox?.()
+    for (const entry of record.queue?.splice(0) ?? []) {
+      entry.resolveDone({ text: '', sessionId: record.sessionId, cancelled: true, notSubmitted: true })
     }
-    return seq
+    // The dispatcher also holds agent references until plugin disposal.
+    const mounts = this.sessionDispatcher.mounts
+    const off = mounts.get(record.agent)
+    mounts.delete(record.agent)
+    for (const fn of off?.reverse() ?? []) {
+      try { fn?.() } catch (error) { this.errLog(`Session tool cleanup failed: ${error.message}`) }
+    }
   }
 
   /**
@@ -874,32 +898,53 @@ export class AgentBridge {
     const pending = record.unconfirmed
     if (!pending) return false
     if (record.agent.status !== 'idle') return true
-    const events = record.agent.session?.snapshotEvents?.() ?? []
+    const inbox = record.agent.inbox
+    if (inbox?.nextTurn?.length || inbox?.nextStep?.length) return true
+    // A durable inbox fold must see the whole log. Do it only after the
+    // submitted turn is terminal, and never refold unchanged blocked logs.
+    const head = sessionHead(record.agent.session)
+    if (head !== undefined && head === pending.blockedHead) return true
     if (!pending.claim.discarded) {
+      const events = sessionTail(record.agent.session, pending.before)
       const reply = readAssistantReply({ events, afterSeq: pending.before, messageId: pending.messageId, claimedTurn: pending.claim.turn })
       if (reply.turnReason === undefined) return true
     }
     try {
-      assertNoPendingInbox(events, record.agent.inbox)
+      assertNoPendingInbox(record.agent.session?.snapshotEvents?.() ?? [], inbox)
     } catch (error) {
-      if (error?.code === 'SESSION_INBOX_PENDING' || error?.code === 'SESSION_INBOX_INVALID') return true
+      if (error?.code === 'SESSION_INBOX_PENDING' || error?.code === 'SESSION_INBOX_INVALID') {
+        pending.blockedHead = head
+        return true
+      }
       throw error
     }
-    pending.offClaim?.()
-    pending.offDiscard?.()
+    record.offInbox?.()
     record.unconfirmed = undefined
     return false
   }
 
   async #submitTurn({ record, before, message, onProgress, signal, onLateReply }) {
+    if (record.released) return { text: '', sessionId: record.sessionId, cancelled: true, notSubmitted: true }
     if (typeof message.id !== 'string' || message.id === '') throw new Error('Host did not assign an id to the submitted message')
     const claim = {}
     const offClaim = this.ctx.on?.('agent/inbox/claimed', event => {
       if (event.agent === record.agent && event.message?.id === message.id) claim.turn = event.turn
     })
-    const offDiscard = this.ctx.on?.('agent/inbox/discarded', event => {
-      if (event.agent === record.agent && event.message?.id === message.id) claim.discarded = true
-    })
+    let offDiscard
+    record.offInbox = () => {
+      record.offInbox = undefined
+      for (const off of [offClaim, offDiscard]) {
+        try { if (typeof off === 'function') off() } catch (error) { this.errLog(`Inbox cleanup failed: ${error.message}`) }
+      }
+    }
+    try {
+      offDiscard = this.ctx.on?.('agent/inbox/discarded', event => {
+        if (event.agent === record.agent && event.message?.id === message.id) claim.discarded = true
+      })
+    } catch (error) {
+      record.offInbox()
+      throw error
+    }
     let retained = false
     try {
       record.agent.followup(message)
@@ -909,7 +954,7 @@ export class AgentBridge {
         record.pendingLateReplies.set(message.id, { callback: onLateReply, before, claim })
       }
       if (result.uncertain === true) {
-        record.unconfirmed = { messageId: message.id, before, claim, offClaim, offDiscard }
+        record.unconfirmed = { messageId: message.id, before, claim }
         retained = true
       }
       if (result.cancelled === true && !discarded && !Number.isFinite(settledSeq)) {
@@ -917,9 +962,9 @@ export class AgentBridge {
         record.suppressedInputs.set(message.id, { before, claim })
       }
       if (Number.isFinite(settledSeq)) {
-        const earlier = readSettledTurns({
-          events: record.agent.session?.snapshotEvents?.() ?? [], afterSeq: record.lastDeliveredSeq ?? -1,
-        }).some(turn => turn.settledSeq < settledSeq)
+        const afterSeq = record.lastDeliveredSeq ?? -1
+        const earlier = sessionTail(record.agent.session, afterSeq)
+          .some(event => event.type === 'turn/end' && event.seq > afterSeq && event.seq < settledSeq)
         if (earlier) {
           record.deliveredTurns ??= new Set()
           record.deliveredTurns.add(settledSeq)
@@ -934,12 +979,12 @@ export class AgentBridge {
       // identity and tell the caller it is unsafe to assume non-submission.
       if (claim.discarded) {
         if (record.agent.status !== 'idle') {
-          record.unconfirmed = { messageId: message.id, before, claim, offClaim, offDiscard }
+          record.unconfirmed = { messageId: message.id, before, claim }
           retained = true
         }
         throw error
       }
-      record.unconfirmed = { messageId: message.id, before, claim, offClaim, offDiscard }
+      record.unconfirmed = { messageId: message.id, before, claim }
       retained = true
       if (onLateReply) {
         record.pendingLateReplies ??= new Map()
@@ -948,10 +993,7 @@ export class AgentBridge {
       this.errLog(`turn submission or wait failed for ${record.agent.session?.id ?? ''}: ${redactSecrets(String(error))}`)
       return { text: '', sessionId: record.agent.session?.id ?? '', uncertain: true }
     } finally {
-      if (!retained) {
-        if (typeof offClaim === 'function') offClaim()
-        if (typeof offDiscard === 'function') offDiscard()
-      }
+      if (!retained) record.offInbox?.()
     }
   }
 
@@ -966,12 +1008,21 @@ export class AgentBridge {
     let lastProgressTools = null
     let lateAnnounced = false
     let cancelNoticeSent = false
+    let lastHead, lastClaim, lastReply
+    const currentReply = () => {
+      const head = sessionHead(record.agent.session)
+      if (head !== undefined && lastHead === head && lastClaim === claim.turn) return lastReply
+      lastHead = head
+      lastClaim = claim.turn
+      lastReply = readAssistantReply({
+        events: sessionTail(record.agent.session, before), afterSeq: before, messageId, claimedTurn: claim.turn,
+      })
+      return lastReply
+    }
 
     while (Date.now() < deadline) {
-      if (signal?.aborted === true) return { text: '', sessionId, cancelled: true, uncertain: true }
-      const events = record.agent.session?.snapshotEvents?.() ?? []
-
-      const reply = readAssistantReply({ events, afterSeq: before, messageId, claimedTurn: claim.turn })
+      if (record.released || signal?.aborted === true) return { text: '', sessionId, cancelled: true, uncertain: true }
+      const reply = currentReply()
       if (claim.discarded) {
         if (record.cancelled !== true) {
           if (record.agent.status !== 'idle') record.unconfirmed = { messageId, before, claim }
@@ -1030,6 +1081,7 @@ export class AgentBridge {
     // its answer would be lost if we simply returned. Keep listening at a
     // slow cadence until the turn settles, then hand the final text to the
     // late-reply callback so the caller can deliver it out of band.
+    if (record.released) return { text: '', sessionId, cancelled: true, uncertain: true }
     if (onLateReply === undefined) return { text: '', sessionId, uncertain: true, ...(record.cancelled === true ? { cancelled: true } : {}) }
     if (!lateAnnounced) {
       lateAnnounced = true
@@ -1045,10 +1097,8 @@ export class AgentBridge {
     const latePollMs = this.eventPollMs
     const lateDeadline = Date.now() + (this.lateReplyMaxWaitMs ?? 60 * 60_000)
     while (Date.now() < lateDeadline) {
-      if (signal?.aborted === true) return { text: '', sessionId, late: true, cancelled: true, uncertain: true }
-      const events = record.agent.session?.snapshotEvents?.() ?? []
-
-      const reply = readAssistantReply({ events, afterSeq: before, messageId, claimedTurn: claim.turn })
+      if (record.released || signal?.aborted === true) return { text: '', sessionId, late: true, cancelled: true, uncertain: true }
+      const reply = currentReply()
       if (claim.discarded) {
         if (record.cancelled !== true) {
           if (record.agent.status !== 'idle') record.unconfirmed = { messageId, before, claim }
@@ -1092,16 +1142,43 @@ export class AgentBridge {
    * subagent finishes and calls send_message back into the parent session).
    */
   async #pollSpontaneous() {
+    if (this.shutdown.signal.aborted) return
+    const pass = this.#pollSessions()
+    this.#activePolls.add(pass)
+    try {
+      await pass
+    } finally {
+      this.#activePolls.delete(pass)
+    }
+  }
+
+  async #pollSessions() {
     for (const [sessionId, record] of this.sessions) {
+      if (this.shutdown.signal.aborted) return
       if (record.busy === true || record.spontaneousSending === true) continue
       if (record.isSideSession === true || sessionId.startsWith('wx-mem-')) continue
       if (!record.conversationId) continue
 
-      const events = record.agent?.session?.snapshotEvents?.() ?? []
       const afterSeq = record.lastDeliveredSeq ?? -1
-
-      const turns = readSettledTurns({ events, afterSeq })
-      for (const turn of turns) {
+      let turns
+      try {
+        const session = record.agent?.session
+        const head = sessionHead(session)
+        // Keep the cadence. Only skip a known unchanged log with no unsent
+        // turn. Inbox discards can happen without a new terminal event.
+        const unchanged = head !== undefined && (head <= afterSeq || head === record.checkedHead)
+        if (unchanged && !record.pendingLateReplies?.size && !record.unconfirmed) continue
+        turns = unchanged ? [] : readSettledTurns({ events: sessionTail(session, afterSeq), afterSeq, replay: record.replay })
+        if (!turns.length) record.checkedHead = head
+      } catch (error) {
+        this.errLog(`session snapshot failed for ${sessionId}: ${redactSecrets(String(error))}`)
+        continue
+      }
+      for (let i = 0; i < turns.length; i++) {
+        const turn = turns[i]
+        if (this.shutdown.signal.aborted) return
+        if (record.released || record.busy) break
+        if (turn.settledSeq <= record.lastDeliveredSeq) continue
         const pendingInputs = turn.inputs?.filter(input => record.pendingLateReplies?.has(input.id)) ?? []
         let pendingInput = pendingInputs.find(input => input.seq === turn.latestInstructionSeq)
         if (!pendingInput && turn.turnReason !== 'completed' && turn.turn !== undefined) {
@@ -1151,6 +1228,17 @@ export class AgentBridge {
           }
           continue
         }
+        if (turn.expiredReminder) {
+          // Coalesce only adjacent expired turns, never across a receipt,
+          // pending callback, cancellation or ordinary delivery boundary.
+          const first = i
+          if (!record.pendingLateReplies?.size && !record.suppressedInputs?.size && !record.deliveredTurns?.size) {
+            while (turns[i + 1]?.expiredReminder) i++
+          }
+          this.#checkpoint(record, turns[i].settledSeq)
+          this.log?.(`expired recurring reminders skipped for ${sessionId}: count=${i - first + 1} settledSeq=${turns[i].settledSeq}`)
+          continue
+        }
         if (turn.turnReason === 'error') logTurnError(this.errLog, sessionId, turn)
         const replyText = turn.turnReason === 'completed' ? turn.text : terminalNotice(turn.turnReason)
         const trimmedReply = replyText.trim()
@@ -1186,6 +1274,8 @@ export class AgentBridge {
         } else break // No recipient yet: leave this and later turns pending.
       }
       for (const [messageId, pending] of record.pendingLateReplies ?? []) {
+        if (this.shutdown.signal.aborted) return
+        if (record.released || record.busy) break
         if (!pending.claim.discarded) continue
         if (record.suppressedInputs?.delete(messageId)) {
           record.pendingLateReplies.delete(messageId)
@@ -1203,11 +1293,12 @@ export class AgentBridge {
         }
       }
       const pending = record.unconfirmed
-      if (pending?.claim.discarded && !record.pendingLateReplies?.has(pending.messageId) && record.agent.status === 'idle') {
+      if (pending && !record.released && !record.busy && !record.pendingLateReplies?.has(pending.messageId)
+        && record.agent.status === 'idle' && (pending.claim.discarded || record.lastDeliveredSeq > pending.before)) {
         try {
           this.#hostUnconfirmed(record)
         } catch (error) {
-          this.errLog(`discarded input cleanup failed for ${sessionId}: ${String(error)}`)
+          this.errLog(`input cleanup failed for ${sessionId}: ${String(error)}`)
         }
       }
     }
@@ -1221,18 +1312,23 @@ export class AgentBridge {
   /** Tear down every session this bridge created. */
   async dispose() {
     this.shutdown.abort()
-    await this.sessionDispatcher.dispose()
     if (this.#spontaneousTimer !== undefined) {
       clearInterval(this.#spontaneousTimer)
       this.#spontaneousTimer = undefined
     }
+    // A cancelled pacer may still transfer a reply to the durable outbox.
+    // Let that callback checkpoint before release disables cursor writes,
+    // or the next bridge will send the same turn again.
+    if (this.#activePolls.size) await Promise.allSettled(this.#activePolls)
     const records = [...this.sessions.values()]
     this.sessions.clear()
+    this.conversationTargets.clear()
+    this.attachPromises.clear()
+    for (const record of records) this.#release(record)
+    await this.sessionDispatcher.dispose()
     await Promise.all(
       records.map(async (record) => {
         try {
-          record.unconfirmed?.offClaim?.()
-          record.unconfirmed?.offDiscard?.()
           await record.dispose()
         } catch (error) {
           this.errLog(`session dispose failed: ${String(error)}`)

@@ -21,7 +21,7 @@ import z from '@deepseek-ai/schemastery'
 import { basename } from 'node:path'
 import { configureWeixinStateDir, accountsDir, readSavedConfig, ensureSessionsDir, sessionsDir, withSavedConfig } from './state.js'
 import { HEARTBEAT_MS, acquireInstanceLock, heartbeatInstanceLock, releaseInstanceLock } from './instance-lock.js'
-import { createOutbox, CONTEXT_TOKEN_TTL_MS } from './message/outbox.js'
+import { createOutbox, CONTEXT_TOKEN_TTL_MS, sendFailure } from './message/outbox.js'
 import { createGatewayControl } from './gateway-control.js'
 import { configureOutbound, sendChunked } from './outbound.js'
 import { ensureSecretModes, redactSecrets } from './credentials.js'
@@ -164,6 +164,15 @@ export function apply(ctx, config) {
   const log = (line) => ctx.logger?.info?.(`dsh-weixin: ${redactSecrets(String(line))}`)
   const warn = (line) => ctx.logger?.warn?.(`dsh-weixin: ${redactSecrets(String(line))}`)
   const fileLog = vendorLogger.withAccount('dsh-weixin')
+  // A host logger failure after enqueue must not make the bridge replay it.
+  const deliveryLog = line => {
+    fileLog.info(line)
+    try { log(line) } catch {}
+  }
+  const deliveryWarn = line => {
+    fileLog.warn(redactSecrets(line))
+    try { warn(line) } catch {}
+  }
 
   // Settings the operator saved through the UI live beside the credentials, so
   // they survive a reinstall of the package. They fill in what the composition
@@ -309,7 +318,10 @@ export function apply(ctx, config) {
           // fenced code block stays inline instead of being swapped for a
           // snippet attachment whose upload can fail and drop the body. Ordinary
           // replies keep the user's richContent setting untouched.
-          await sendChunked(transport, { ...current, richContent: false }, { conversationId, text, contextToken: '' })
+          return sendChunked(transport, { ...current, richContent: false }, {
+            source: 'dispatch reply', conversationId, text, contextToken: '',
+            canSend: () => transports.get(accountId) === transport && !isAccountPaused(accountId) && allowed(sessionDispatcherConfig()),
+          })
         },
         progressAfterMs: config.progressAfterMs,
         progressToolAfterMs: config.progressToolAfterMs,
@@ -334,7 +346,9 @@ export function apply(ctx, config) {
           if (cancelled || !gatewayEnabled() || isAccountPaused(targetAccountId) || transports.get(targetAccountId) !== liveTransport) {
             throw new Error('the originating account became unavailable for the reply')
           }
-          const outbound = await resolveOutboundReply({
+          return sendReply({
+            source: 'spontaneous reply',
+            canSend: () => !cancelled && gatewayEnabled() && !isAccountPaused(targetAccountId) && transports.get(targetAccountId) === liveTransport,
             config: liveCfg,
             transport: liveTransport,
             cwd,
@@ -346,21 +360,14 @@ export function apply(ctx, config) {
             warn,
             fileLog: vendorLogger,
           })
-          await sendChunked(liveTransport, liveCfg, {
-            conversationId: targetConvId,
-            text: outbound.text,
-            contextToken: '',
-          })
-          log(`spontaneous reply (e.g. subagent completion) delivered to ${targetConvId}`)
-          vendorLogger.info(`spontaneous reply delivered to ${targetConvId}`)
         },
       })
 
       outbox = createOutbox({
         stateRoot,
         transportFor: (accountId) => !cancelled && gatewayEnabled() && !isAccountPaused(accountId) ? transports.get(accountId) : undefined,
-        warn,
-        log,
+        warn: deliveryWarn,
+        log: deliveryLog,
       })
       outbox.start()
       senderLimiter = createSenderLimiter({ perMinute: config.senderRatePerMinute })
@@ -383,7 +390,7 @@ export function apply(ctx, config) {
         lockHeartbeat.unref?.()
       }
 
-      configureOutbound({ outbox, warn, snippetsDir: statePaths(stateRoot).snippetsDir.absolute })
+      configureOutbound({ outbox, warn: deliveryWarn, log: deliveryLog, snippetsDir: statePaths(stateRoot).snippetsDir.absolute })
 
     })()
     // A disabled gateway has no startLoop awaiting setup, but setup failures
@@ -543,8 +550,10 @@ export function apply(ctx, config) {
       })
 
       const previous = transports.get(account.accountId)
-      transports.set(account.accountId, next)
       if (previous !== undefined) {
+        // The outbox and spontaneous replies also look up this map. Hide
+        // both generations until the old account's last POST has settled.
+        transports.delete(account.accountId)
         // Stop before start, never the other way round. The server hands each
         // message to whichever poll asks first, so two live long-polls on one
         // credential split the inbound queue between them instead of
@@ -554,10 +563,8 @@ export function apply(ctx, config) {
       }
       // The transport already isolates per-message failures, so no extra catch
       // here: an error must not be reported twice or swallowed twice.
-      if (!canStart()) {
-        if (transports.get(account.accountId) === next) gateway.stopAccount(account.accountId)
-        return
-      }
+      if (!canStart()) return
+      transports.set(account.accountId, next)
       await next.start(gateway.wrapInbound(account.accountId, handler))
       if (!canStart()) {
         if (transports.get(account.accountId) === next) gateway.stopAccount(account.accountId)
@@ -880,18 +887,19 @@ function createInboundHandler({ config, accountId, transport, bridge, seen, log,
   const personaCommands = (conversationId) => createSendCommands({
     conversationId, mediaDirs, cwd, stateDir: stateRoot,
     ...(effectiveConfig.current.maxMediaBytes === undefined ? {} : { maxBytes: effectiveConfig.current.maxMediaBytes }),
-    warn, sendMedia: (params) => transport.sendMedia(params),
+    warn, sendMedia: params => outbox.serialize(accountId, conversationId, async () => {
+      if (outbox.hasPending(accountId, conversationId)) throw new Error('earlier reply pending')
+      try {
+        return await transport.sendMedia(params)
+      } catch (error) {
+        throw new Error(sendFailure(error).reason)
+      }
+    }),
   })
   return async (message) => {
     const receivedAt = Date.now()
-    // iLink only honours an inbound `context_token` for about ten minutes after
-    // the message arrives (issue #9); reusing it past that is answered with
-    // `prepare failed`. A long turn, its progress notes and its final reply can
-    // all outlive the window, which is exactly how they used to fall into the
-    // durable outbox and die there (issue #21). `sendToken()` hands back the
-    // inbound token while it is still safe and, once it is past the TTL, asks
-    // the transport to refresh its typing ticket and returns `undefined` so the
-    // send rides the no-token fallback path instead of a dead token.
+    // Rotate the routing hint for long turns using the existing local policy.
+    // A routing refusal does not establish a server-side expiry deadline.
     let tokenRefreshed = false
     const sendToken = async () => {
       const token = message.contextToken
@@ -1000,6 +1008,7 @@ function createInboundHandler({ config, accountId, transport, bridge, seen, log,
     if (message.unsupported !== undefined) {
       await sendChunked(transport, config, {
         conversationId: message.conversationId,
+        source: 'unsupported notice', durable: false,
         text: createTranslator(effectiveConfig.current.locale).t('notice.unsupported', { kind: message.unsupported }),
         contextToken: message.contextToken,
       })
@@ -1016,6 +1025,7 @@ function createInboundHandler({ config, accountId, transport, bridge, seen, log,
       if (gate.shouldWarn === true) {
         await sendChunked(transport, config, {
           conversationId: message.conversationId,
+          source: 'rate limit notice', durable: false,
           text: createTranslator(effectiveConfig.current.locale).t('notice.rateLimited', {
             seconds: Math.max(1, Math.ceil(gate.retryAfterMs / 1000)),
           }),
@@ -1033,6 +1043,7 @@ function createInboundHandler({ config, accountId, transport, bridge, seen, log,
       if (dailyGate.shouldWarn === true) {
         await sendChunked(transport, config, {
           conversationId: message.conversationId,
+          source: 'daily limit notice', durable: false,
           text: createTranslator(effectiveConfig.current.locale).t('notice.dailyLimited', {
             limit: dailyGate.limit,
           }),
@@ -1082,12 +1093,16 @@ function createInboundHandler({ config, accountId, transport, bridge, seen, log,
         const t = createTranslator(effectiveConfig.current.locale).t
         const conversationId = message.conversationId
         if (!accountId || !conversationId || !outbox) return t('error.featureUnavailable')
-        if (retry) {
-          const result = await outbox.flush({ force: true, accountId, conversationId })
-          return t('outbox.result', { unavailable: 0, ...result })
+        try {
+          if (retry) {
+            const result = await outbox.flush({ force: true, accountId, conversationId })
+            return t('outbox.result', { unavailable: 0, ...result })
+          }
+          const count = outbox.pending().filter(item => item.accountId === accountId && item.conversationId === conversationId).length
+          return t('outbox.pending', { count })
+        } catch {
+          return t('error.featureUnavailable')
         }
-        const count = outbox.pending().filter(item => item.accountId === accountId && item.conversationId === conversationId).length
-        return t('outbox.pending', { count })
       },
       accountId,
       accountLabel: registryEntry?.label ?? null,
@@ -1106,10 +1121,11 @@ function createInboundHandler({ config, accountId, transport, bridge, seen, log,
       await sendChunked(transport, config, {
         conversationId: message.conversationId,
         text: replyText,
+        source: 'session command',
         durable: durableCommandReply,
+        queueReceipt: !durableCommandReply,
         contextToken: message.contextToken,
       })
-      fileLog.info(`answered session command ${JSON.stringify(message.text.trim())} for ${message.conversationId}`)
       return
     }
 
@@ -1192,7 +1208,7 @@ function createInboundHandler({ config, accountId, transport, bridge, seen, log,
     try {
       const startedAt = Date.now()
       let lateOutbound
-      let lateTextDelivered = false
+      let lateSend
       const reply = await bridge.deliver({
         conversationId: message.conversationId,
         accountId,
@@ -1206,6 +1222,7 @@ function createInboundHandler({ config, accountId, transport, bridge, seen, log,
           // keeps even a late note deliverable on the tokenless path.
           await sendChunked(transport, config, {
             conversationId: message.conversationId,
+            source: 'progress notice',
             text: `（${note}）`,
             contextToken: await sendToken(),
             durable: false,
@@ -1217,44 +1234,38 @@ function createInboundHandler({ config, accountId, transport, bridge, seen, log,
         // original one is one-shot and long expired by then).
         onLateReply: async (late) => {
           if (late.kind === 'discarded') {
-            await sendChunked(transport, effectiveConfig.current, {
+            return sendChunked(transport, effectiveConfig.current, {
+              source: 'discarded notice',
               conversationId: message.conversationId,
               text: createTranslator(effectiveConfig.current.locale).t('notice.inputDiscarded'),
               contextToken: '',
             })
-            return
           }
           if (late.kind === 'timeout-notice' || late.kind === 'cancel-pending') {
-            await sendChunked(transport, config, {
+            return sendChunked(transport, config, {
+              source: 'wait notice',
               conversationId: message.conversationId,
               text: createTranslator(effectiveConfig.current.locale).t(late.kind === 'cancel-pending' ? 'notice.cancelPending' : 'notice.longRunning'),
               contextToken: await sendToken(),
               durable: false,
             })
-            return
           }
-          await transport.refreshConfig()
-          lateOutbound ??= await resolveOutboundReply({
-            config,
-            transport,
-            mediaDirs, cwd,
-            stateRoot,
-            reply: late.text,
-            conversationId: message.conversationId,
-            contextToken: '',
-            warn,
-            fileLog,
-          })
-          if (!lateTextDelivered) {
-            await sendChunked(transport, config, {
-              conversationId: message.conversationId,
-              text: lateOutbound.text,
-              contextToken: '',
-            })
-            lateTextDelivered = true
-          }
-          log(`late reply delivered for ${message.conversationId}`)
-          fileLog.info(`late reply delivered to ${message.conversationId} after the wait gave up`)
+          // Once accepted or persisted, the bridge may checkpoint the turn.
+          // Concurrent callbacks must share even an in-flight media upload.
+          lateSend ??= sendChunked(transport, config, {
+            source: 'late reply', conversationId: message.conversationId, text: late.text, contextToken: '',
+            prepareMedia: async waiting => {
+              if (!waiting) {
+                try { await transport.refreshConfig() } catch {}
+              }
+              lateOutbound ??= await resolveOutboundReply({
+                config, transport, mediaDirs, cwd, stateRoot, reply: late.text,
+                conversationId: message.conversationId, contextToken: '', warn, fileLog, waiting,
+              })
+              return lateOutbound
+            },
+          }).catch(error => { lateSend = undefined; throw error })
+          return lateSend
         },
       })
       if (reply.uncertain === true) {
@@ -1268,8 +1279,7 @@ function createInboundHandler({ config, accountId, transport, bridge, seen, log,
       log(`turn settled in ${Date.now() - startedAt}ms for ${message.conversationId}`)
 
       fileLog.info(`accepted message ${message.id} from ${message.senderId} (conversation ${message.conversationId}); agent turn settled in ${Date.now() - startedAt}ms`)
-      // A late reply already went out through onLateReply; sending the empty
-      // text here would be a stray message.
+      // onLateReply owns the late result, including any persisted suffix.
       if (reply.late === true) return
       // A cancelled turn has nothing to say: `/cancel` already sent its own
       // receipt, and an empty chunk would be a blank bubble in the chat.
@@ -1283,7 +1293,7 @@ function createInboundHandler({ config, accountId, transport, bridge, seen, log,
       // the safe window, `sendToken()` refreshes the typing ticket and this
       // reply rides the tokenless path instead of failing into the outbox.
       const replyToken = await sendToken()
-      const outbound = await resolveOutboundReply({
+      await sendReply({
         config,
         transport,
         mediaDirs, cwd,
@@ -1294,15 +1304,16 @@ function createInboundHandler({ config, accountId, transport, bridge, seen, log,
         warn,
         fileLog,
       })
-      await sendChunked(transport, config, {
-        conversationId: message.conversationId,
-        text: outbound.text,
-        contextToken: replyToken,
-      })
     } catch (error) {
+      // An outbound failure has its own diagnostic. Sending a second "turn
+      // failed" bubble here can duplicate a partial reply or expose a path.
+      // The host may already have acted. Keep the inbound record for
+      // review instead of marking it completed or rerunning the turn.
+      if (error?.outcome) throw new Error('reply could not be persisted', { cause: error })
       warn(`turn failed: ${String(error)}`)
       await sendChunked(transport, config, {
         conversationId: message.conversationId,
+        source: 'processing notice', durable: false,
         text: createTranslator(effectiveConfig.current.locale).t('error.processing', { reason: String(error) }),
         contextToken: await sendToken(),
       })
@@ -1310,6 +1321,14 @@ function createInboundHandler({ config, accountId, transport, bridge, seen, log,
       if (config.typingIndicator) await transport.setTyping(false, message.conversationId)
     }
   }
+}
+
+function sendReply(params) {
+  return sendChunked(params.transport, params.config, {
+    conversationId: params.conversationId, contextToken: params.contextToken,
+    text: params.reply, source: params.source, canSend: params.canSend,
+    prepareMedia: waiting => resolveOutboundReply({ ...params, waiting }),
+  })
 }
 
 /**
@@ -1338,13 +1357,15 @@ function createInboundHandler({ config, accountId, transport, bridge, seen, log,
  * @param {string} [params.contextToken]
  * @param {(line: string) => void} params.warn
  * @param {{ info: (line: string) => void }} [params.fileLog]  Durable record.
- * @returns {Promise<string>} text to send, with a failure note when applicable
+ * @param {boolean} [params.waiting] Keep file references as text behind older pending replies.
+ * @returns {Promise<{text:string,sent:string[],uncertain?:boolean}>}
  */
 export async function resolveOutboundReply(params) {
   const text = params.reply ?? ''
   const fileLog = params.fileLog ?? { info: () => {} }
   if (params.config.mediaEnabled === false) return { text, sent: [] }
   try {
+    let uncertain = false
     const result = await deliverOutboundMedia({
       text,
       to: params.conversationId,
@@ -1375,15 +1396,21 @@ export async function resolveOutboundReply(params) {
       // plugin-driven attachment went out as `to=undefined`, the getUploadUrl
       // request lost `to_user_id`, and the server answered `{ret:-2}` — the
       // file never reached the upload path at all. Adapt the differing key.
-      send: ({ filePath, to, contextToken, cdnBaseUrl, maxBytes, allowedDirs }) =>
-        params.transport.sendMedia({ filePath, conversationId: to, contextToken, cdnBaseUrl, maxBytes, allowedDirs }),
+      send: async ({ filePath, to, contextToken, cdnBaseUrl, maxBytes, allowedDirs }) => {
+        if (params.waiting) throw new Error('earlier reply pending')
+        try {
+          return await params.transport.sendMedia({ filePath, conversationId: to, contextToken, cdnBaseUrl, maxBytes, allowedDirs })
+        } catch (error) {
+          const failure = sendFailure(error)
+          uncertain ||= failure.uncertain
+          throw new Error(failure.reason)
+        }
+      },
     })
     if (result.sent.length > 0) {
-      const names = result.sent.map((filePath) => filePath.split('/').pop()).join(', ')
-      params.warn(`sent ${result.sent.length} outbound media file(s)`)
-      fileLog.info(`sent ${result.sent.length} outbound media file(s): ${names}`)
+      fileLog.info(`API accepted ${result.sent.length} outbound media file(s)`)
     }
-    return { text: result.text, sent: result.sent }
+    return { text: result.text, sent: result.sent, uncertain }
   } catch (error) {
     // deliverOutboundMedia is written not to throw; if a future edit breaks
     // that, the reply must still go out rather than the turn dying here.

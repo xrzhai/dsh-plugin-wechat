@@ -26,19 +26,23 @@ import path from 'node:path'
 /**
  * 热路径的文本缓存。
  *
- * 每条入站消息都会重读几个小 JSON（config、accounts-registry、persona、
- * conv memory），而 `readFileSync` 的开销主要在 open/read/close 与 UTF-8 解码，
+ * 每条入站消息都会重读几个小 JSON（config、accounts-registry），
+ * 而 `readFileSync` 的开销主要在 open/read/close 与 UTF-8 解码，
  * 不在 `JSON.parse`。缓存**文本**而不是解析后的对象：每次调用仍然 parse 出
  * 一个新对象，调用方照旧可以随意修改、写回，不存在「改到缓存里的共享对象」
  * 这种隐蔽 bug。
  *
- * 失效靠 `stat`（mtime + size + ino）：原子写的 rename 会换 inode，普通覆盖
- * 会改 mtime/size，所以下一次读必然拿到新内容。缓存上限 512 条，超出按插入
- * 顺序淘汰最旧的一条（Map 的迭代顺序就是插入顺序，读命中时重新插入以维持
- * 近似 LRU）。
+ * 每次读都 stat，授权判断不能依赖时间窗口。按 UTF-16 每个码元两字节保守
+ * 估算文本占用，条数另设上限以约束小文件元数据。大于 512 KiB 的文本
+ * 只缓存最近一份，最多占总预算的一半，避免大文件扫描挤掉常用小配置。
  */
 const TEXT_CACHE_LIMIT = 512
+const TEXT_CACHE_BYTES = 2 * 1024 * 1024
+const LARGE_ENTRY_BYTES = TEXT_CACHE_BYTES / 4
+const MAX_ENTRY_BYTES = TEXT_CACHE_BYTES / 2
 const textCache = new Map()
+let cachedBytes = 0
+let largeFile
 
 /**
  * Read a file as UTF-8 text, reusing the previous read when the file has not
@@ -48,27 +52,49 @@ const textCache = new Map()
  * @returns {string}
  */
 export function readTextFileCached(file) {
-  const stat = fs.statSync(file)
   const hit = textCache.get(file)
-  if (hit !== undefined && hit.mtimeMs === stat.mtimeMs && hit.size === stat.size && hit.ino === stat.ino) {
+  let stat
+  try {
+    stat = fs.statSync(file)
+  } catch (error) {
+    clearTextFileCache(file)
+    throw error
+  }
+  const { mtimeMs, ctimeMs, size, dev, ino } = stat
+  if (hit !== undefined && hit.mtimeMs === mtimeMs && hit.ctimeMs === ctimeMs &&
+      hit.size === size && hit.dev === dev && hit.ino === ino) {
     textCache.delete(file)
     textCache.set(file, hit)
     return hit.text
   }
+  if (hit !== undefined) clearTextFileCache(file)
   const text = fs.readFileSync(file, 'utf8')
-  textCache.delete(file)
-  textCache.set(file, { mtimeMs: stat.mtimeMs, size: stat.size, ino: stat.ino, text })
-  if (textCache.size > TEXT_CACHE_LIMIT) {
-    const oldest = textCache.keys().next().value
-    textCache.delete(oldest)
+  const bytes = text.length * 2
+  if (bytes > MAX_ENTRY_BYTES) return text
+  if (bytes > LARGE_ENTRY_BYTES && largeFile !== undefined) clearTextFileCache(largeFile)
+  while (textCache.size >= TEXT_CACHE_LIMIT || cachedBytes + bytes > TEXT_CACHE_BYTES) {
+    clearTextFileCache(textCache.keys().next().value)
   }
+  if (bytes > LARGE_ENTRY_BYTES) largeFile = file
+  textCache.set(file, { mtimeMs, ctimeMs, size, dev, ino, text, bytes })
+  cachedBytes += bytes
   return text
 }
 
 /** Drop one file (or everything) from the cache — used after a write and by tests. */
 export function clearTextFileCache(file) {
-  if (file === undefined) textCache.clear()
-  else textCache.delete(file)
+  if (file === undefined) {
+    textCache.clear()
+    cachedBytes = 0
+    largeFile = undefined
+  } else {
+    const hit = textCache.get(file)
+    if (hit !== undefined) {
+      if (file === largeFile) largeFile = undefined
+      cachedBytes -= hit.bytes
+      textCache.delete(file)
+    }
+  }
 }
 
 /**
@@ -76,7 +102,8 @@ export function clearTextFileCache(file) {
  *
  * @param {string} file absolute path
  * @param {unknown} value anything `JSON.stringify` accepts
- * @param {{ mode?: number, warn?: (message: string) => void, indent?: string | number, durable?: boolean }} [options]
+ * @param {{ mode?: number, warn?: (message: string) => void, indent?: string | number, durable?: boolean, createDirectory?: boolean, onRenameError?: (error: NodeJS.ErrnoException) => void }} [options]
+ *   Set `createDirectory` to false for a pre-created private directory.
  *   `durable` (default true) keeps the fsync before the rename. Pass `false`
  *   for state that rebuilds itself or that may lose its last minutes without
  *   consequence (today's counters, derived summaries): the rename is still
@@ -95,7 +122,7 @@ export function atomicWriteJson(file, value, options = {}) {
   const durable = options.durable !== false
   const temp = `${file}.${process.pid}.${Date.now().toString(36)}.tmp`
   try {
-    fs.mkdirSync(path.dirname(file), { recursive: true })
+    if (options.createDirectory !== false) fs.mkdirSync(path.dirname(file), { recursive: true })
     // fsync the data before the rename: without it a crash can leave the
     // rename durable while the bytes it points at are not.
     const handle = fs.openSync(temp, 'w', mode)
@@ -105,7 +132,14 @@ export function atomicWriteJson(file, value, options = {}) {
     } finally {
       fs.closeSync(handle)
     }
-    fs.renameSync(temp, file)
+    try {
+      fs.renameSync(temp, file)
+    } catch (error) {
+      // Let callers distinguish a failed replacement from open/write/fsync
+      // failures without parsing a warning or exposing the payload.
+      options.onRenameError?.(error)
+      throw error
+    }
     // The rename already changes mtime/ino, so the next read would miss anyway;
     // dropping the entry keeps a same-millisecond rewrite from ever serving the
     // previous bytes.
