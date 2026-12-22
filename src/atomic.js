@@ -33,14 +33,16 @@ import path from 'node:path'
  * 这种隐蔽 bug。
  *
  * 每次读都 stat，授权判断不能依赖时间窗口。按 UTF-16 每个码元两字节保守
- * 估算文本占用，条数另设上限以约束小文件元数据。过大的单个文件直接读，
- * 不挤掉常用配置。
+ * 估算文本占用，条数另设上限以约束小文件元数据。大于 512 KiB 的文本
+ * 只缓存最近一份，最多占总预算的一半，避免大文件扫描挤掉常用小配置。
  */
 const TEXT_CACHE_LIMIT = 512
 const TEXT_CACHE_BYTES = 2 * 1024 * 1024
-const MAX_ENTRY_BYTES = TEXT_CACHE_BYTES / 4
+const LARGE_ENTRY_BYTES = TEXT_CACHE_BYTES / 4
+const MAX_ENTRY_BYTES = TEXT_CACHE_BYTES / 2
 const textCache = new Map()
 let cachedBytes = 0
+let largeFile
 
 /**
  * Read a file as UTF-8 text, reusing the previous read when the file has not
@@ -69,9 +71,11 @@ export function readTextFileCached(file) {
   const text = fs.readFileSync(file, 'utf8')
   const bytes = text.length * 2
   if (bytes > MAX_ENTRY_BYTES) return text
+  if (bytes > LARGE_ENTRY_BYTES && largeFile !== undefined) clearTextFileCache(largeFile)
   while (textCache.size >= TEXT_CACHE_LIMIT || cachedBytes + bytes > TEXT_CACHE_BYTES) {
     clearTextFileCache(textCache.keys().next().value)
   }
+  if (bytes > LARGE_ENTRY_BYTES) largeFile = file
   textCache.set(file, { mtimeMs, ctimeMs, size, dev, ino, text, bytes })
   cachedBytes += bytes
   return text
@@ -82,9 +86,11 @@ export function clearTextFileCache(file) {
   if (file === undefined) {
     textCache.clear()
     cachedBytes = 0
+    largeFile = undefined
   } else {
     const hit = textCache.get(file)
     if (hit !== undefined) {
+      if (file === largeFile) largeFile = undefined
       cachedBytes -= hit.bytes
       textCache.delete(file)
     }
@@ -96,7 +102,7 @@ export function clearTextFileCache(file) {
  *
  * @param {string} file absolute path
  * @param {unknown} value anything `JSON.stringify` accepts
- * @param {{ mode?: number, warn?: (message: string) => void, indent?: string | number, durable?: boolean, createDirectory?: boolean }} [options]
+ * @param {{ mode?: number, warn?: (message: string) => void, indent?: string | number, durable?: boolean, createDirectory?: boolean, onRenameError?: (error: NodeJS.ErrnoException) => void }} [options]
  *   Set `createDirectory` to false for a pre-created private directory.
  *   `durable` (default true) keeps the fsync before the rename. Pass `false`
  *   for state that rebuilds itself or that may lose its last minutes without
@@ -126,7 +132,14 @@ export function atomicWriteJson(file, value, options = {}) {
     } finally {
       fs.closeSync(handle)
     }
-    fs.renameSync(temp, file)
+    try {
+      fs.renameSync(temp, file)
+    } catch (error) {
+      // Let callers distinguish a failed replacement from open/write/fsync
+      // failures without parsing a warning or exposing the payload.
+      options.onRenameError?.(error)
+      throw error
+    }
     // The rename already changes mtime/ino, so the next read would miss anyway;
     // dropping the entry keeps a same-millisecond rewrite from ever serving the
     // previous bytes.
