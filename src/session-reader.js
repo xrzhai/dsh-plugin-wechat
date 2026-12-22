@@ -15,6 +15,7 @@
  * (`src/sidechat-core.ts`, `streamTexts` / `messageTexts` / `liveTexts`).
  * @module dsh-weixin/session-reader
  */
+import { expiredReminderTurn } from './schedule-replay.js'
 
 /** Durable event types that carry settled assistant output. */
 const SETTLED_TYPES = new Set(['assistant/message'])
@@ -99,6 +100,7 @@ export function readAssistantReply({ events, afterSeq = -1, messageId, claimedTu
     }
     // A claimed turn may fail before its input reaches the message surface.
     // Only its terminal failure is safe to report without that input event.
+    if (claimedTurn === undefined) return readAssistantReply({ events: [] })
     const start = all.findLastIndex(event => event.type === 'turn/start' && event.data?.turn === claimedTurn)
     const following = start < 0 ? [] : all.slice(start + 1)
     const boundary = following.findIndex(event => event.type === 'turn/end' || event.type === 'turn/start')
@@ -296,11 +298,16 @@ function isControlReply(text) {
  * @param {object} params
  * @param {readonly any[]} params.events  `agent.session.snapshotEvents()`.
  * @param {number} [params.afterSeq]      Ignore events at or below this seq.
+ * @param {{ through: number, cutoff: number }} [params.replay] Cold restore bounds.
  * @returns {Array<{ text: string, settledSeq: number, pendingTools: string[],
- *   turnError: (string | undefined), turnErrorCode: (string | undefined), turnReason: string, turnSettled: boolean, silentRecoveredFromSeq?: number }>}
+ *   turnError: (string | undefined), turnErrorCode: (string | undefined), turnReason: string, turnSettled: boolean, silentRecoveredFromSeq?: number, expiredReminder?: boolean }>}
  */
-export function readSettledTurns({ events, afterSeq = -1 }) {
-  /** @type {Array<{ text: string, settledSeq: number, pendingTools: string[], turnError: (string | undefined), turnErrorCode: (string | undefined), turnReason: string, turnSettled: boolean, silentRecoveredFromSeq?: number }>} */
+export function readSettledTurns({ events, afterSeq = -1, replay }) {
+  // An open tail cannot produce a spontaneous reply. Avoid assembling its
+  // assistant text and tool map while a long-running task is still active.
+  const lastEnd = events?.findLastIndex(event => event?.type === 'turn/end') ?? -1
+  if (lastEnd < 0 || events[lastEnd].seq <= afterSeq) return []
+  /** @type {Array<{ text: string, settledSeq: number, pendingTools: string[], turnError: (string | undefined), turnErrorCode: (string | undefined), turnReason: string, turnSettled: boolean, silentRecoveredFromSeq?: number, expiredReminder?: boolean }>} */
   const turns = []
   let current = null
   let inputs = []
@@ -319,7 +326,8 @@ export function readSettledTurns({ events, afterSeq = -1 }) {
     }
   }
 
-  for (const event of events ?? []) {
+  for (let index = 0; index <= lastEnd; index++) {
+    const event = events[index]
     if (event?.type === 'turn/start') { inputs = []; latestInstructionSeq = -1 }
     if (event?.type === 'user/message') {
       if (typeof event.data?.id === 'string') inputs.push({ id: event.data.id, seq: event.seq })
@@ -359,6 +367,7 @@ export function readSettledTurns({ events, afterSeq = -1 }) {
         const reply = current.turnSettled ? completedTurnReply(current.events, current.text) : { text: current.text }
         turns.push({
           text: reply.text,
+          ...(current.turnSettled && expiredReminderTurn(current.events, replay) ? { expiredReminder: true } : {}),
           ...(reply.silentRecoveredFromSeq !== undefined ? { silentRecoveredFromSeq: reply.silentRecoveredFromSeq } : {}),
           settledSeq: current.settledSeq,
           turn: event.data?.turn,
