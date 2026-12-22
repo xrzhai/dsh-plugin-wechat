@@ -8,6 +8,21 @@ export const REMINDER_GRACE_MS = 60 * 60 * 1000
 // The middle instruction changed between the fixed-rate and calendar hosts.
 const BATCH = /^\[SCHEDULE REMINDER BATCH\]\n[^\r\n]+\nreminders_json: (.+)$/
 
+// These producers append user-role context alongside the scheduled input.
+// Neither the producer nor the form alone proves that a message is context.
+const HOST_CONTEXT_FORMS = new Map([
+  ['time-context', 'snapshot'],
+  ['runtime-context', 'snapshot'],
+  ['skill-catalog', 'catalog'],
+  ['agent-instructions', 'instructions'],
+])
+
+function appendedHostContext(event) {
+  const source = event.data?.source
+  return event.surfaceOp === 'append' && typeof source?.form === 'string'
+    && HOST_CONTEXT_FORMS.get(source.kind) === source.form
+}
+
 function expiredBatch(message, cutoff) {
   if (message?.source?.kind !== 'schedule' || message.source.form === 'relay'
     || !Array.isArray(message.content) || message.content.length !== 1) return false
@@ -39,6 +54,9 @@ export function expiredReminderTurn(events, replay) {
   for (const event of events) {
     if (!scheduled && (event.type === 'assistant/message' || event.type === 'tool/call')) return false
     if (event.type !== 'user/message') continue
+    if (event.data?.role !== undefined && event.data.role !== 'user') return false
+    if (scheduled && appendedHostContext(event)) continue
+    if (event.surfaceOp !== undefined && event.surfaceOp !== 'append') return false
     if (!expiredBatch(event.data, replay.cutoff)) return false
     scheduled = true
   }

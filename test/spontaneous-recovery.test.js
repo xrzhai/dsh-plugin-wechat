@@ -2,14 +2,18 @@ import './synthetic-user-message.mjs'
 import assert from 'node:assert/strict'
 import test from 'node:test'
 import { AgentBridge } from '../src/agent-bridge.js'
+import { readSettledTurns } from '../src/session-reader.js'
 import { REMINDER_GRACE_MS } from '../src/schedule-replay.js'
 import { scopedLineKey, readLines, writeLines } from '../src/sessions.js'
-import { sessionTail } from '../src/session-tail.js'
+import { lastEventSeq, sessionTail } from '../src/session-tail.js'
 
 const account = 'test-bot', chat = 'synthetic', id = 'topic'
 const key = scopedLineKey(account, chat)
 const old = Date.now() - 8 * 86400_000
 const input = (kind, text) => ({ source: { kind }, content: [{ type: 'text', text }] })
+const context = (kind = 'time-context', form = 'snapshot') => ({
+  ...input(kind, 'synthetic context'), source: { kind, form }, role: 'user',
+})
 const batch = (...times) => input('schedule', [
   '[SCHEDULE REMINDER BATCH]',
   'This is a scheduled message from the user',
@@ -22,7 +26,10 @@ function turn(events, text, inputs = [], time = old) {
   const turn = events.length
   const push = (type, data) => events.push({ seq: events.length, type, data, time })
   push('turn/start', { turn })
-  for (const message of inputs) push('user/message', { id: 'i-' + events.length, ...message })
+  for (const message of inputs) {
+    push('user/message', { id: 'i-' + events.length, ...message })
+    events.at(-1).surfaceOp = 'append'
+  }
   push('assistant/message', { message: { content: [{ type: 'text', text }] } })
   push('turn/end', { turn, reason: { kind: 'completed' } })
   return events.length - 1
@@ -51,21 +58,34 @@ function fixture(t, events, lastDeliveredSeq = -1) {
   return { agent, agents, session, sent, scans, logs, listeners, open, cursor: () => readLines()[key].lines[0].lastDeliveredSeq }
 }
 
-test('8 days offline: skip 26 recurring batches, checkpoint through retries, never replay on reload', async t => {
+test('8 days offline: skip 26 recurring batches with host context, checkpoint through retries, never replay on reload', async t => {
   const events = []
   const checkpoint = turn(events, 'already delivered')
   for (let i = 0; i < 26; i++) {
     const time = old + i * 3600_000
-    turn(events, 'different wording ' + i, [batch(time)], time)
+    const inputs = [batch(time), context()]
+    if (i === 0 || i === 13) inputs.push(context('runtime-context', 'snapshot'))
+    if (i % 6 === 0) inputs.push(context('skill-catalog', 'catalog'))
+    if (i === 0 || i === 25) inputs.push(context('agent-instructions', 'instructions'))
+    turn(events, 'different wording ' + i, inputs, time)
   }
   const skipped = events.length - 1
-  turn(events, 'one-shot result', [input('schedule', '[SCHEDULE REMINDER]\nschedule_id_json: "task-0"')])
+  const replay = { through: skipped, cutoff: Date.now() - REMINDER_GRACE_MS }
+  const turns = readSettledTurns({ events, afterSeq: checkpoint, replay })
+  assert.equal(turns.filter(turn => turn.expiredReminder).length, 26)
+  assert.equal(turns.flatMap(turn => turn.inputIds).length, 26 + 26 + 2 + 5 + 2)
+  turn(events, 'one-shot result', [input('schedule', '[SCHEDULE REMINDER]\nschedule_id_json: "task-0"'), context()])
   turn(events, 'subtask', [input('subagent-settled', 'done')])
   turn(events, 'regular', [input('user', 'drink water')])
-  turn(events, 'fresh', [batch(Date.now())], Date.now())
+  turn(events, 'fresh', [batch(Date.now()), context()], Date.now())
   const f = fixture(t, events, checkpoint)
-  let bridge = await f.open({ onSpontaneousReply: () => { throw new Error('offline') } })
+  const attempted = []
+  let bridge = await f.open({ onSpontaneousReply: reply => {
+    attempted.push(reply.text)
+    throw new Error('offline')
+  } })
   await bridge.testPollSpontaneous()
+  assert.deepEqual(attempted, ['one-shot result'])
   assert.equal(f.cursor(), skipped)
   assert.match(f.logs.join(''), /expired recurring reminders skipped .*count=26 /)
   assert.ok(!f.logs.join('').includes('drink water'))
@@ -79,6 +99,80 @@ test('8 days offline: skip 26 recurring batches, checkpoint through retries, nev
   bridge = await f.open()
   await bridge.testPollSpontaneous()
   assert.deepEqual(f.sent, ['one-shot result', 'subtask', 'regular', 'fresh'])
+})
+
+test('only exact appended host context after a recurring batch is eligible', async t => {
+  const events = [], expected = []
+  const keep = (label, inputs) => {
+    expected.push(label)
+    turn(events, label, inputs)
+  }
+  const withContext = [batch(old), context()]
+  for (const [kind, form] of [
+    ['user', 'snapshot'], ['weixin-dispatch', 'snapshot'], ['subagent-settled', 'notice'],
+    ['relay', 'snapshot'], ['agent-message', 'relay'], ['time-context', 'relay'],
+    ['time-context', 'catalog'], ['runtime-context', 'instructions'],
+    ['skill-catalog', 'snapshot'], ['agent-instructions', 'catalog'], ['unknown', 'snapshot'],
+  ]) keep(kind + '/' + form, [...withContext, context(kind, form)])
+  keep('missing form', [...withContext, input('time-context', 'opaque')])
+  keep('missing source', [...withContext, {}])
+  keep('unknown source', [...withContext, input('unknown', 'opaque')])
+  keep('conflicting role', [batch(old), { ...context(), role: 'assistant' }])
+  keep('relayed batch', [{ ...batch(old), source: { kind: 'schedule', form: 'relay' } }, context()])
+  keep('metadata first', [context(), batch(old)])
+  keep('metadata only', [context()])
+  keep('one shot mixed in', [...withContext, input('schedule', '[SCHEDULE REMINDER]')])
+  keep('unknown framing', [input('schedule', 'reminders_json: []'), context()])
+  keep('replacement', withContext)
+  events.at(-3).surfaceOp = { op: 'replace' }
+  keep('replaced batch', withContext)
+  events.at(-4).surfaceOp = { op: 'replace' }
+  keep('missing surface op', withContext)
+  delete events.at(-3).surfaceOp
+  const f = fixture(t, events)
+  const bridge = await f.open()
+  await bridge.testPollSpontaneous()
+  assert.deepEqual(f.sent, expected)
+  assert.equal(f.cursor(), events.length - 1)
+})
+
+test('expiry is strict for both occurrence and completion, and cannot cross the attach boundary', async t => {
+  const now = Date.now(), cutoff = now - REMINDER_GRACE_MS
+  t.mock.method(Date, 'now', () => now)
+  const events = []
+  turn(events, 'expired', [batch(cutoff - 1), context()], cutoff - 1)
+  turn(events, 'completion boundary', [batch(old), context()], cutoff)
+  const lastSettled = turn(events, 'occurrence boundary', [batch(old, cutoff), context()], old)
+  turn(events, 'partial on restore', [batch(old), context()])
+  const end = events.pop()
+  const f = fixture(t, events)
+  const bridge = await f.open()
+  await bridge.testPollSpontaneous()
+  assert.equal(f.cursor(), lastSettled)
+  events.push(end)
+  await bridge.testPollSpontaneous()
+  assert.deepEqual(f.sent, ['completion boundary', 'occurrence boundary', 'partial on restore'])
+  assert.equal(f.cursor(), end.seq)
+})
+
+test('seq is the next offset and snapshot bounds are half-open, including a newly appended last event', () => {
+  const events = [], ranges = []
+  const session = {
+    get seq() { return events.length },
+    snapshotEvents(from, to) {
+      ranges.push([from, to])
+      return events.slice(from, to)
+    },
+  }
+  assert.equal(lastEventSeq(session), -1)
+  assert.deepEqual(sessionTail(session, -1), [])
+  const checkpoint = turn(events, 'delivered')
+  const end = turn(events, 'pending', [batch(old), context()])
+  assert.equal(lastEventSeq(session), end)
+  assert.deepEqual(sessionTail(session, checkpoint), events.slice(checkpoint + 1))
+  assert.deepEqual(sessionTail(session, end - 1), events.slice(checkpoint + 1))
+  assert.deepEqual(sessionTail(session, end), [])
+  assert.deepEqual(ranges, [[checkpoint + 1, undefined], [end, undefined], [0, end]])
 })
 
 test('protect mixed sources, partial turns, unknown times and live appends even when their text matches', async t => {
