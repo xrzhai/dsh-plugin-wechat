@@ -102,7 +102,7 @@ export function clearTextFileCache(file) {
  *
  * @param {string} file absolute path
  * @param {unknown} value anything `JSON.stringify` accepts
- * @param {{ mode?: number, warn?: (message: string) => void, indent?: string | number, durable?: boolean, createDirectory?: boolean }} [options]
+ * @param {{ mode?: number, warn?: (message: string) => void, indent?: string | number, durable?: boolean, createDirectory?: boolean, onRenameError?: (error: NodeJS.ErrnoException) => void }} [options]
  *   Set `createDirectory` to false for a pre-created private directory.
  *   `durable` (default true) keeps the fsync before the rename. Pass `false`
  *   for state that rebuilds itself or that may lose its last minutes without
@@ -132,7 +132,14 @@ export function atomicWriteJson(file, value, options = {}) {
     } finally {
       fs.closeSync(handle)
     }
-    fs.renameSync(temp, file)
+    try {
+      fs.renameSync(temp, file)
+    } catch (error) {
+      // Let callers distinguish a failed replacement from open/write/fsync
+      // failures without parsing a warning or exposing the payload.
+      options.onRenameError?.(error)
+      throw error
+    }
     // The rename already changes mtime/ino, so the next read would miss anyway;
     // dropping the entry keeps a same-millisecond rewrite from ever serving the
     // previous bytes.

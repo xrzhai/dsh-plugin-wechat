@@ -1,4 +1,4 @@
-// node bench/resident.mjs [rounds]
+// node bench/resident.mjs [rounds] [--include-previous] [full oversized ...]
 // Synthetic storage benchmark. Each cell runs in a fresh process using the
 // same Node executable and isolated network/state harness as the test suite.
 import '../test/isolate-host-state.mjs'
@@ -10,6 +10,7 @@ import { setTimeout as sleep } from 'node:timers/promises'
 import { fileURLToPath, pathToFileURL } from 'node:url'
 
 const baseline = 'd0c0ad0adb6b5ec70159ad9c48e763b64e0ac89e'
+const previous = 'd5698b2e12798c98cfa383ce73241ce60242afba'
 const project = fileURLToPath(new URL('../', import.meta.url))
 const root = process.env.DSH_WEIXIN_STATE_DIR
 process.env.DSH_HOME = path.join(process.env.HOME, '.dsh')
@@ -22,33 +23,79 @@ const id = i => String(1800000000000000000n + BigInt(i))
 
 // Count calls at the fs API boundary, including ENOENT probes. Exclude
 // fixture setup, module loading, recovery checks and explicit GC from timings.
-function instrument() {
-  const io = { writeBytes: 0, missingReads: 0 }
-  for (const op of ['readFile', 'writeFile', 'stat', 'mkdir', 'chmod', 'fsync', 'rename', 'unlink']) {
+function instrument(count, ledger) {
+  const io = { writeBytes: 0, missingReads: 0, ledgerRenameErrors: 0, ledgerRenameRetries: 0, deniedMessages: 0 }
+  const costs = {}
+  if (count) costs.retryGap = new Float64Array(count)
+  const renameErrors = {}
+  let index = 0
+  let failedIndex
+  let deniedAt
+  let nested = false
+  for (const op of ['readFile', 'writeFile', 'open', 'close', 'stat', 'mkdir', 'chmod', 'fsync', 'rename', 'unlink']) {
     io[op] = 0
+    const times = count ? new Float64Array(count) : null
+    if (times) costs[op] = times
     const original = fs[op + 'Sync']
     fs[op + 'Sync'] = (...args) => {
+      if (nested) return original(...args)
       io[op]++
       if (op === 'writeFile') io.writeBytes += Buffer.byteLength(args[1])
+      const replacingLedger = op === 'rename' && args[1] === ledger
+      if (replacingLedger && failedIndex === index) io.ledgerRenameRetries++
+      const start = times ? performance.now() : 0
+      // Interval between a denied rename and the next pending-record read
+      // for this message. Includes error cleanup, timer and scheduling.
+      if (op === 'readFile' && failedIndex === index && deniedAt !== undefined) {
+        costs.retryGap[index] += start - deniedAt
+        deniedAt = undefined
+      }
+      nested = true
       try {
         return original(...args)
       } catch (error) {
         if (op === 'readFile' && error.code === 'ENOENT') io.missingReads++
+        if (replacingLedger) {
+          if (failedIndex !== index) io.deniedMessages++
+          failedIndex = index
+          deniedAt = performance.now()
+          io.ledgerRenameErrors++
+          const code = error.code + '/' + error.errno
+          renameErrors[code] = (renameErrors[code] ?? 0) + 1
+        }
         throw error
+      } finally {
+        nested = false
+        if (times) times[index] += performance.now() - start
       }
     }
   }
-  return io
+  // Attribute the same messages around the p95. Residual includes JS, JSON,
+  // GC and instrumentation. These are means in the 94th–96th percentile band.
+  function nearP95ms(timings) {
+    const ranks = Array.from(timings.keys()).sort((a, b) => timings[a] - timings[b])
+    const band = ranks.slice(Math.floor(count * 0.94), Math.ceil(count * 0.96))
+    const mean = values => band.reduce((sum, i) => sum + values[i], 0) / band.length
+    const result = { total: round(mean(timings) / 1000) }
+    let residual = result.total
+    for (const [key, times] of Object.entries(costs)) {
+      result[key] = round(mean(times))
+      residual -= result[key]
+    }
+    return { ...result, residual: round(residual) }
+  }
+  return { io, renameErrors, nearP95ms, begin: i => { index = i } }
 }
 
 async function measure(source, scenario) {
   const { readTextFileCached } = await import(pathToFileURL(path.join(source, 'atomic.js')))
   const { createInboundPendingStore, InboundPendingError } = await import(pathToFileURL(path.join(source, 'message/inbound-pending.js')))
-  let warning
+  let warnings = 0
+  let firstWarning
   const options = {
     accountId: 'fixture',
     syncBufPath: path.join(root, 'accounts', 'fixture.sync.json'),
-    warn: line => { warning = line; console.error(line) },
+    warn: line => { warnings++; firstWarning ??= line },
   }
   const store = createInboundPendingStore(options)
   const ledger = path.join(store.dir, 'completed.json')
@@ -72,16 +119,18 @@ async function measure(source, scenario) {
     // is intentionally atypical for a single active account.
     for (let i = 0; i < count; i++) fs.writeFileSync(coldFile(i), JSON.stringify({ i, text: 'x'.repeat(96 * 1024) }))
   } else if (scenario === 'oversized') {
-    // Explicitly measure the cost of bypassing a single large, hot file.
+    // Verify repeated reads of a single large, hot file alongside small ones.
     fs.writeFileSync(coldFile(0), JSON.stringify({ text: 'x'.repeat(384 * 1024) }))
   }
   const timings = new Float64Array(count)
-  const io = instrument()
-  let completionRetries = 0
+  const messaging = scenario === 'fresh' || scenario === 'full'
+  const { io, renameErrors, begin, nearP95ms } = instrument(messaging ? count : 0, ledger)
+  const failed = new Set()
   global.gc()
   const cpu = process.cpuUsage()
   const start = performance.now()
   for (let i = 0; i < count; i++) {
+    begin(i)
     const before = performance.now()
     if (scenario === 'idle') {
       await sleep(10)
@@ -101,19 +150,13 @@ async function measure(source, scenario) {
         })
         assert.equal(record.status, 'queued')
         assert.ok(store.claim(record.key).ok)
-        // Rapid replacement can hit a transient Windows sharing conflict.
-        // Keep both attempts and the delay in all metrics. Retry only the
-        // completion marker once, never the handler or the benchmark cell.
-        warning = undefined
+        // Call the transport's completion API exactly once. Count
+        // failed completions and verify their started records after restart.
         try {
-          assert.ok(store.complete(record.key))
+          assert.equal(await store.complete(record.key, { canRetry: () => true }), true)
         } catch (error) {
-          if (process.platform !== 'win32' || !(error instanceof InboundPendingError) ||
-              !warning?.startsWith('could not write completed.json: EPERM:') || !warning.includes('rename')) throw error
-          assert.equal(store.stage({ id: messageId }).status, 'started')
-          completionRetries++
-          await sleep(25)
-          assert.ok(store.complete(record.key))
+          if (!(error instanceof InboundPendingError)) throw error
+          failed.add(messageId)
         }
       }
     }
@@ -123,38 +166,56 @@ async function measure(source, scenario) {
   const { user, system } = process.cpuUsage(cpu)
   global.gc()
   const { rss, heapUsed } = process.memoryUsage()
+  const breakdown = messaging ? { nearP95ms: nearP95ms(timings) } : {}
   timings.sort()
   const result = {
     rssMiB: round(rss / mib), heapMiB: round(heapUsed / mib),
     cpuMs: round((user + system) / 1000), wallMs: round(wallMs),
-    p50us: round(percentile(timings, 0.5)), p95us: round(percentile(timings, 0.95)), completionRetries, ...io,
+    p50us: round(percentile(timings, 0.5)), p95us: round(percentile(timings, 0.95)),
+    completionFailures: failed.size, warnings, ...io, renameErrors, ...breakdown,
   }
+  if (firstWarning) console.error(firstWarning)
   // Keep live state reachable through GC and verify the entire FIFO on disk.
-  assert.deepEqual(store.recover(), { queued: [], unresolved: 0 })
+  assert.deepEqual(store.recover(), { queued: [], unresolved: failed.size })
   readConfig()
-  const total = history + (scenario === 'fresh' || scenario === 'full' ? count : 0)
-  const expected = Array.from({ length: Math.min(4096, total) }, (_, i) => id(Math.max(0, total - 4096) + i))
+  const total = history + (messaging ? count : 0)
+  const expected = Array.from({ length: total }, (_, i) => id(i)).filter(key => !failed.has(key)).slice(-4096)
   assert.deepEqual(JSON.parse(fs.readFileSync(ledger, 'utf8')).ids, expected)
   const restarted = createInboundPendingStore(options)
+  assert.deepEqual(restarted.recover(), { queued: [], unresolved: failed.size })
+  for (const key of failed) assert.equal(restarted.stage({ id: key }).status, 'started')
   for (const key of expected) assert.equal(restarted.stage({ id: key }).status, 'completed')
   return result
 }
 
-function compare(rounds) {
-  assert.ok(Number.isSafeInteger(rounds) && rounds > 0)
-  const original = path.join(root, 'original')
+function extract(revision) {
+  const original = path.join(root, revision ?? 'candidate')
   fs.mkdirSync(path.join(original, 'message'), { recursive: true })
   fs.writeFileSync(path.join(original, 'package.json'), '{"type":"module"}')
   for (const file of ['atomic.js', 'message/inbound-pending.js']) {
-    fs.writeFileSync(path.join(original, file), execFileSync('git', ['show', baseline + ':src/' + file], { cwd: project }))
+    const bytes = revision
+      ? execFileSync('git', ['show', revision + ':src/' + file], { cwd: project })
+      : fs.readFileSync(path.join(project, 'src', file))
+    fs.writeFileSync(path.join(original, file), bytes)
   }
-  const sources = { baseline: original, candidate: path.join(project, 'src') }
-  console.log(JSON.stringify({ node: process.version, platform: process.platform, baseline, rounds, counts }))
-  for (const scenario of Object.keys(counts)) {
-    const runs = { baseline: [], candidate: [] }
+  return original
+}
+
+function compare(rounds) {
+  assert.ok(Number.isSafeInteger(rounds) && rounds > 0)
+  const sources = { baseline: extract(baseline) }
+  const includePrevious = process.argv.includes('--include-previous')
+  if (includePrevious) sources.previous = extract(previous)
+  sources.candidate = extract()
+  console.log(JSON.stringify({ node: process.version, platform: process.platform, baseline,
+    previous: includePrevious ? previous : undefined, rounds, counts }))
+  const selected = process.argv.slice(3).filter(s => s !== '--include-previous')
+  for (const scenario of selected.length ? selected : Object.keys(counts)) {
+    assert.ok(Object.hasOwn(counts, scenario), 'unknown scenario: ' + scenario)
+    const runs = Object.fromEntries(Object.keys(sources).map(version => [version, []]))
     for (let i = 0; i < rounds; i++) {
       const order = Object.keys(sources)
-      if (i % 2) order.reverse()
+      order.push(...order.splice(0, i % order.length))
       for (const version of order) {
         const result = JSON.parse(execFileSync(process.execPath, [
           '--expose-gc', fileURLToPath(import.meta.url), '--cell', sources[version], scenario,
@@ -166,8 +227,9 @@ function compare(rounds) {
     for (const [version, results] of Object.entries(runs)) {
       const median = {}
       for (const key of Object.keys(results[0])) {
+        if (typeof results[0][key] !== 'number') continue
         const values = results.map(r => r[key]).sort((a, b) => a - b)
-        median[key] = (values[Math.floor(rounds / 2)] + values[Math.floor((rounds - 1) / 2)]) / 2
+        median[key] = round((values[Math.floor(rounds / 2)] + values[Math.floor((rounds - 1) / 2)]) / 2)
       }
       console.log(JSON.stringify({ scenario, version, median }))
     }

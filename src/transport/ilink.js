@@ -765,7 +765,10 @@ export class ILinkTransport {
       this.errLog(`inbound message ${message.id || '(no id)'} failed after starting; it is retained and will not replay automatically`)
       throw error
     }
-    if (this.pendingStore.complete(record.key) !== true) {
+    const scheduler = this.#scheduler
+    if (await this.pendingStore.complete(record.key, {
+      canRetry: () => this.running && this.#scheduler === scheduler,
+    }) !== true) {
       throw new Error('inbound handler finished but its completion marker could not be persisted')
     }
     this.#warnedRecords.delete(record.key)
