@@ -504,8 +504,47 @@ test('manual outbox recovery is authorized and limited to the originating chat',
   await inbound({ ...f.message('recover'), text: '/outbox retry' })
   assert.equal(f.sent[1].text, 'kept for test-user')
   assert.equal(f.sent.length, 3)
+  assert.match(f.sent[2].text, /^本次微信接口接受 1 条，发送未确认 0 条，无可用连接 0 条。仍保留 0 条待发。$/)
   assert.deepEqual(queue.pending().map(item => item.conversationId), ['another'])
   assert.equal(f.sessions.length, 0)
+})
+
+test('a settled turn whose reply cannot be saved reports an unresolved inbound without a second bubble', async t => {
+  const f = fixture(t, { enabled: true, deliver: async () => ({ text: 'unsaved answer' }) })
+  await until(() => f.started.length === 1, 'transport starts')
+  const transport = f.started[0]
+  const attempts = []
+  transport.send = async ({ text }) => { attempts.push(text); throw new Error('offline') }
+  const rename = fs.renameSync
+  t.mock.method(fs, 'renameSync', (from, to) => {
+    if (to === path.join(f.root, 'outbox.json')) throw new Error('synthetic storage failure')
+    return rename(from, to)
+  })
+  await assert.rejects(transport.testInbound(f.message('unsaved')), /reply could not be persisted/)
+  assert.deepEqual(attempts, ['unsaved answer'])
+})
+
+test('a replacement transport cannot send a retry until the old account finishes stopping', async t => {
+  const hold = deferred()
+  const f = fixture(t, { enabled: true, captureOutboxTick: true, stop: () => hold.promise })
+  await until(() => f.started.length === 1, 'first transport starts')
+  const queue = createOutbox({ stateRoot: f.root, transportFor: () => undefined })
+  queue.enqueue({ accountId: ACCOUNT, conversationId: 'test-user', text: 'retry after reload' })
+  try {
+    f.login.onAccountControlChange(ACCOUNT)
+    await until(() => f.stopped.length === 1, 'old transport begins to drain')
+    f.runOutbox()
+    await tick()
+    assert.equal(f.started.length, 1)
+    assert.deepEqual(f.sent, [])
+    assert.equal(queue.pending().length, 1)
+  } finally {
+    hold.resolve()
+  }
+  await until(() => f.started.length === 2, 'replacement transport starts')
+  f.runOutbox()
+  await until(() => !queue.pending().length, 'retry has settled')
+  assert.deepEqual(f.sent.map(m => m.text), ['retry after reload'])
 })
 
 test('outbox retry waits while the authorization registry is corrupt', async (t) => {

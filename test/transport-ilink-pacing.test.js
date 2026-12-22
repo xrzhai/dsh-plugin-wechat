@@ -6,6 +6,7 @@ import { test } from 'node:test'
 import { setImmediate as tick } from 'node:timers/promises'
 import { OutboundPacer, DEFAULT_MAX_PENDING_SENDS } from '../src/message/rate-limit.js'
 import { ILinkTransport } from '../src/transport/ilink.js'
+import { sendFailure } from '../src/message/outbox.js'
 
 function fixture(t, options = {}) {
   const transport = new ILinkTransport({
@@ -141,6 +142,25 @@ test('session rejection interrupts a queued cooldown and closes the gate', async
   assert.equal(transport.pacer.pending, 0)
   await assert.rejects(send(transport, 'after'), { name: 'AbortError' })
   assert.equal(calls.mock.callCount(), 0)
+})
+
+test('paced attachment keeps the vendor timeout distinct from a definite routing rejection', async t => {
+  const transport = fixture(t, { sendIntervalMs: 1 })
+  const filePath = path.join(process.env.DSH_WEIXIN_STATE_DIR, 'outcome.txt')
+  fs.writeFileSync(filePath, 'synthetic')
+  let attempts = 0
+  t.mock.method(globalThis, 'fetch', async url => {
+    if (String(url).includes('/getuploadurl')) return Response.json({ upload_full_url: 'https://upload.invalid/' })
+    if (String(url).startsWith('https://upload.invalid')) {
+      return new Response(null, { headers: { 'x-encrypted-param': 'stub' } })
+    }
+    if (++attempts === 1) throw new DOMException('synthetic timeout', 'TimeoutError')
+    return Response.json({ ret: -2, errmsg: 'prepare failed' })
+  })
+  const sendFile = () => transport.sendMedia({ filePath, conversationId: 'peer', contextToken: 'context' })
+  await assert.rejects(sendFile(), error => sendFailure(error).uncertain === true)
+  await assert.rejects(sendFile(), error => sendFailure(error).prepareFailed === true && !sendFailure(error).uncertain)
+  assert.equal(attempts, 2)
 })
 
 for (const stopAt of ['upload', 'caption', 'never']) {

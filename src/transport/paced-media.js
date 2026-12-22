@@ -41,6 +41,9 @@ export async function sendPacedMedia(params, post, signal) {
     return { kind, ...result }
   } catch (error) {
     if (signal.aborted || error instanceof OutboundMediaError) throw error
+    // sendFailure uses this metadata to keep an unanswered POST distinct
+    // from a definite rejection, even if a text fallback later succeeds.
+    if (error?.deliveryUncertain || error?.sendOutcome) throw error
     throw new OutboundMediaError(`upload/send failed: ${String(error?.message ?? error)}`, 'send-failed')
   }
 }

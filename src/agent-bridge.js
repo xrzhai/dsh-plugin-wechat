@@ -120,6 +120,7 @@ export function sessionIdFor(conversationId, accountId) {
 
 export class AgentBridge {
   #spontaneousTimer
+  #activePolls = new Set()
 
   /** @param {AgentBridgeOptions} options */
   constructor(options) {
@@ -1141,7 +1142,19 @@ export class AgentBridge {
    * subagent finishes and calls send_message back into the parent session).
    */
   async #pollSpontaneous() {
+    if (this.shutdown.signal.aborted) return
+    const pass = this.#pollSessions()
+    this.#activePolls.add(pass)
+    try {
+      await pass
+    } finally {
+      this.#activePolls.delete(pass)
+    }
+  }
+
+  async #pollSessions() {
     for (const [sessionId, record] of this.sessions) {
+      if (this.shutdown.signal.aborted) return
       if (record.busy === true || record.spontaneousSending === true) continue
       if (record.isSideSession === true || sessionId.startsWith('wx-mem-')) continue
       if (!record.conversationId) continue
@@ -1163,6 +1176,7 @@ export class AgentBridge {
       }
       for (let i = 0; i < turns.length; i++) {
         const turn = turns[i]
+        if (this.shutdown.signal.aborted) return
         if (record.released || record.busy) break
         if (turn.settledSeq <= record.lastDeliveredSeq) continue
         const pendingInputs = turn.inputs?.filter(input => record.pendingLateReplies?.has(input.id)) ?? []
@@ -1260,6 +1274,7 @@ export class AgentBridge {
         } else break // No recipient yet: leave this and later turns pending.
       }
       for (const [messageId, pending] of record.pendingLateReplies ?? []) {
+        if (this.shutdown.signal.aborted) return
         if (record.released || record.busy) break
         if (!pending.claim.discarded) continue
         if (record.suppressedInputs?.delete(messageId)) {
@@ -1301,6 +1316,10 @@ export class AgentBridge {
       clearInterval(this.#spontaneousTimer)
       this.#spontaneousTimer = undefined
     }
+    // A cancelled pacer may still transfer a reply to the durable outbox.
+    // Let that callback checkpoint before release disables cursor writes,
+    // or the next bridge will send the same turn again.
+    if (this.#activePolls.size) await Promise.allSettled(this.#activePolls)
     const records = [...this.sessions.values()]
     this.sessions.clear()
     this.conversationTargets.clear()

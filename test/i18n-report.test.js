@@ -43,6 +43,14 @@ test('catalogue entries have both locales and interpolate newly migrated failure
   assert.match(translate('notice.longRunning', {}, 'en'), /result/)
 })
 
+test('outbox retry reports WeChat API acceptance in both locales', () => {
+  const counts = { sent: 1, failed: 2, unavailable: 3, remaining: 5 }
+  assert.equal(translate('outbox.result', counts, 'zh'),
+    '本次微信接口接受 1 条，发送未确认 2 条，无可用连接 3 条。仍保留 5 条待发。')
+  assert.equal(translate('outbox.result', counts, 'en'),
+    'Accepted by the WeChat API: 1. Send unconfirmed: 2. No connection: 3. Still pending: 5.')
+})
+
 test('live command help includes English /compact and omits retired commands', () => {
   const help = buildCommandsHelp(createTranslator('en').t, { all: true })
   assert.match(help, /^\/compact compact the current topic’s history in DSH immediately$/m)

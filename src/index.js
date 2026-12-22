@@ -550,8 +550,10 @@ export function apply(ctx, config) {
       })
 
       const previous = transports.get(account.accountId)
-      transports.set(account.accountId, next)
       if (previous !== undefined) {
+        // The outbox and spontaneous replies also look up this map. Hide
+        // both generations until the old account's last POST has settled.
+        transports.delete(account.accountId)
         // Stop before start, never the other way round. The server hands each
         // message to whichever poll asks first, so two live long-polls on one
         // credential split the inbound queue between them instead of
@@ -561,10 +563,8 @@ export function apply(ctx, config) {
       }
       // The transport already isolates per-message failures, so no extra catch
       // here: an error must not be reported twice or swallowed twice.
-      if (!canStart()) {
-        if (transports.get(account.accountId) === next) gateway.stopAccount(account.accountId)
-        return
-      }
+      if (!canStart()) return
+      transports.set(account.accountId, next)
       await next.start(gateway.wrapInbound(account.accountId, handler))
       if (!canStart()) {
         if (transports.get(account.accountId) === next) gateway.stopAccount(account.accountId)
@@ -1307,7 +1307,9 @@ function createInboundHandler({ config, accountId, transport, bridge, seen, log,
     } catch (error) {
       // An outbound failure has its own diagnostic. Sending a second "turn
       // failed" bubble here can duplicate a partial reply or expose a path.
-      if (error?.outcome) return
+      // The host may already have acted. Keep the inbound record for
+      // review instead of marking it completed or rerunning the turn.
+      if (error?.outcome) throw new Error('reply could not be persisted', { cause: error })
       warn(`turn failed: ${String(error)}`)
       await sendChunked(transport, config, {
         conversationId: message.conversationId,
